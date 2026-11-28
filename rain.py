@@ -6,8 +6,9 @@ Home Assistant, arredondadas a 2 casas (~1 km). Guardada em memória e renovada 
 Automação (opcional, desligada por padrão): quando a chuva do quarto de hora atual ou do
 seguinte chega ao nível escolhido (moderada ou forte), fecha os estores abertos, acende as
 luzes das mesmas divisões e anuncia pela Alexa. Quando a chuva passa (menos de 0,3 mm/h na
-hora seguinte) e ainda é dia (sol acima do horizonte), reabre os estores que fechou e apaga
-as luzes que acendeu. Aparelhos bloqueados no painel nunca são mexidos.
+hora seguinte) dentro do horário de reabrir (por padrão, com o sol acima do horizonte; ou
+entre duas horas escolhidas), reabre os estores que fechou e apaga as luzes que acendeu.
+Aparelhos bloqueados no painel nunca são mexidos.
 """
 import asyncio
 import json
@@ -26,7 +27,10 @@ MIN_CLOSED = 30 * 60       # fica fechado pelo menos 30 min antes de pensar em r
 ANNOUNCE_CLOSE = "Fechando janelas devido a mau tempo"
 ANNOUNCE_OPEN = "A chuva passou. Reabrindo as janelas"
 
-DEFAULT_SETTINGS = {"enabled": False, "level": "heavy", "announce": True}
+# reopen: "sun" = reabre se a chuva passar com o sol acima do horizonte;
+#         "window" = reabre se passar entre reopen_from e reopen_to (hora local desta máquina).
+DEFAULT_SETTINGS = {"enabled": False, "level": "heavy", "announce": True,
+                    "reopen": "sun", "reopen_from": "08:00", "reopen_to": "20:00"}
 
 
 class Rain:
@@ -130,6 +134,14 @@ class Rain:
         s = await self._ha("GET", "/api/states/sun.sun")
         return s.get("state") == "above_horizon"
 
+    async def _may_reopen(self):
+        s = self.settings()
+        if s.get("reopen") == "window":
+            now = time.strftime("%H:%M", time.localtime())
+            a, b = s.get("reopen_from", "08:00"), s.get("reopen_to", "20:00")
+            return a <= now < b if a <= b else (now >= a or now < b)  # janela que passa da meia-noite
+        return await self._sun_up()
+
     async def _announce(self, text):
         if not self.settings()["announce"]:
             return
@@ -184,7 +196,7 @@ class Rain:
             for e in lights:
                 await self._service(e.split(".")[0], "turn_off", {"entity_id": e})
         else:
-            log.info("Chuva passou já de noite: estores ficam fechados")
+            log.info("Chuva passou fora do horário de reabrir: estores ficam fechados")
         self.st["rain_event"] = {"active": False, "ended": time.time(), "reopened": reopen}
         self.save()
 
@@ -207,7 +219,7 @@ class Rain:
                 await self._close(f"{max(ahead[:2]):.1f} mm/h")
             return
         if time.time() - ev.get("since", 0) >= MIN_CLOSED and max(ahead) < DRY:
-            await self._end(reopen=await self._sun_up())
+            await self._end(reopen=await self._may_reopen())
 
     async def run(self):
         await asyncio.sleep(20)

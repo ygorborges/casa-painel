@@ -141,6 +141,8 @@ h1 {
 .wx-note { color: var(--muted); font-size: 13px; text-align: center; margin: 10px 0 0; }
 .wx-auto { display: flex; flex-direction: column; gap: 12px; margin-top: 22px; }
 .wx-conn { margin-top: 22px; }
+.reopen-times { display: flex; gap: 8px; flex-wrap: wrap; }
+.reopen-times .time-pill input { background: transparent; border: 0; color: inherit; font: inherit; }
 .warn-text { color: var(--bad); }
 .wx-event { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; font-weight: 600; color: var(--sky); }
 .wx-event .ic { width: 17px; height: 17px; }
@@ -393,6 +395,16 @@ h1 {
   }
   .sheet.show { transform: translate(-50%, -50%) scale(1); opacity: 1; }
   .sheet-grip { display: none; }
+  /* Folha "Tempo": usa a largura do ecrã (no PC, gráficos maiores e opções ao lado) */
+  .sheet.wide { width: min(1080px, calc(100vw - 64px)); max-height: 90vh; }
+  .sheet.wide .wx-chart { height: clamp(160px, 26vh, 260px); }
+  .sheet.wide .wx-prob { height: clamp(100px, 16vh, 170px); }
+}
+@media (min-width: 980px) {
+  .sheet.wide #sheet-body { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(300px, 1fr); column-gap: 32px; align-items: start; }
+  .sheet.wide .wx { grid-row: 1 / span 2; }
+  .sheet.wide .wx-auto { margin-top: 0; }
+  .sheet.wide .wx-bar i { max-width: 18px; }
 }
 .sheet-grip { width: 40px; height: 5px; border-radius: 3px; background: var(--surface-2); margin: 0 auto 14px; }
 .sheet-head { display: flex; align-items: center; gap: 12px; margin-bottom: 22px; }
@@ -494,6 +506,11 @@ h1 {
 .stat strong { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .big-toggle { width: 100%; padding: 18px; border-radius: 20px; background: var(--surface-2); font-weight: 700; font-size: 16px; display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 18px; transition: background .2s, color .2s; }
 .big-toggle.on { background: var(--accent); color: var(--accent-ink); }
+/* "Não perturbe" (Echo, Fire TV): lilás em vez do laranja de "ligado" */
+.big-toggle.dnd.on { background: rgb(167, 139, 250); color: #1b1235; }
+.dnd-note { margin: -8px 2px 16px; }
+.chip.dnd { color: rgb(196, 181, 253); border-color: rgba(167, 139, 250, .35); }
+.chip.dnd > .ic { width: 15px; height: 15px; color: rgb(167, 139, 250); }
 .link-btn { display: flex; align-items: center; gap: 10px; width: 100%; padding: 14px 16px; border-radius: 16px; background: var(--surface-2); font-weight: 600; }
 .note { color: var(--muted); font-size: 13px; margin: 0 0 16px; }
 

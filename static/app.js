@@ -235,10 +235,10 @@ function model() {
       .map((x) => x.entity_id)
       .find((id) => id.startsWith('sensor.') && states[id]?.attributes.device_class === 'power') || null;
     if (!rooms.has(areaId)) rooms.set(areaId, []);
-    rooms.get(areaId).push({ id: e.entity_id, domain, power, light: isLightId(e.entity_id) });
+    rooms.get(areaId).push({ id: e.entity_id, domain, power, light: isLightId(e.entity_id), dnd: isDnd(e.entity_id) });
   }
   const order = (name) => { const i = AREA_ORDER.indexOf(name.toLowerCase()); return i < 0 ? 99 : i; };
-  const rank = (i) => (i.light ? 0 : { cover: 1, switch: 2 }[i.domain] ?? 3);
+  const rank = (i) => (i.light ? 0 : i.dnd ? 3 : { cover: 1, switch: 2 }[i.domain] ?? 3);
   return [...rooms.entries()]
     .map(([areaId, items]) => ({
       areaId,
@@ -257,6 +257,11 @@ const UNLOCK_WORD = 'desbloquear';
 // Tomadas marcadas como luz (ex.: candeeiro numa tomada): contam como luz e respondem a
 // ligar/desligar todas, mas não a brilho/tom/cor.
 const isLightId = (id) => id.startsWith('light.') || extras.asLights.has(id);
+// Interruptores "Não perturbe" (Echo, Fire TV): não são tomadas; ligado = sem avisos nem notificações.
+const isDnd = (id) => id.startsWith('switch.') && /nao_perturbe|do_not_disturb/.test(id);
+const DND_GLOW = '167, 139, 250';
+const displayName = (item) => (item.dnd ? nameOf(item.id).replace(/\s*n[aã]o perturbe$/i, '') || nameOf(item.id) : nameOf(item.id));
+const itemIcon = (item) => (item.dnd ? (isOn(item.id) ? 'bellOff' : 'bell') : item.light ? iconFor('light', nameOf(item.id)) : iconFor(item.domain, nameOf(item.id)));
 
 let extrasSig = '';
 function applyExtras(data) {
@@ -405,6 +410,7 @@ function glowOf(id) {
     return rgb ? rgb.join(', ') : '255, 178, 74';
   }
   if (id.startsWith('cover.')) return '140, 202, 255';
+  if (isDnd(id)) return DND_GLOW;
   return '255, 178, 74';
 }
 
@@ -420,6 +426,7 @@ function stateText(item) {
     if (pos === undefined || pos === 100) return 'Aberto';
     return `Aberto ${pos} %`;
   }
+  if (item.dnd) return s.state === 'on' ? 'Não perturbe · sem avisos' : 'Avisos ativos';
   const w = item.power ? watts(item.power) : null;
   if (s.state === 'on') return w && w >= 1 ? `Ligado · ${fmtWatts(w)}` : 'Ligado';
   return 'Desligado';
@@ -618,7 +625,7 @@ function makeTile(item) {
   const hasMore = true;
   el.innerHTML = `
     <button class="tile-main" type="button">
-      <span class="tile-icon">${icon(item.light ? iconFor('light', nameOf(item.id)) : iconFor(item.domain, nameOf(item.id)))}</span>
+      <span class="tile-icon">${icon(itemIcon(item))}</span>
       <span class="tile-text"><span class="tile-badges"></span><span class="tile-name"></span><span class="tile-state"></span></span>
     </button>
     <button class="tile-more" type="button" aria-label="Ajustar">${icon('sliders')}</button>
@@ -653,7 +660,9 @@ function updateTile(item) {
   el.classList.toggle('pending', pendingIds.has(item.id));
   el.classList.toggle('moving', s.state === 'opening' || s.state === 'closing');
   el.style.setProperty('--glow', glowOf(item.id));
-  $('.tile-name', el).textContent = nameOf(item.id);
+  $('.tile-name', el).textContent = displayName(item);
+  el.classList.toggle('dnd', !!item.dnd);
+  if (item.dnd) { const ic = $('.tile-icon', el); const want = icon(itemIcon(item)); if (ic.innerHTML !== want) ic.innerHTML = want; }
   $('.tile-state', el).textContent = stateText(item);
   $('.tile-main', el).setAttribute('aria-pressed', on ? 'true' : 'false');
   $('.tile-main', el).setAttribute('aria-label', `${nameOf(item.id)}: ${stateText(item)}`);
@@ -683,18 +692,20 @@ function renderSummary(rooms) {
   const items = rooms.flatMap((r) => r.items);
   const lights = items.filter((i) => i.light);
   const covers = items.filter((i) => i.domain === 'cover');
-  const plugs = items.filter((i) => i.domain === 'switch' && !i.light);
+  const plugs = items.filter((i) => i.domain === 'switch' && !i.light && !i.dnd);
+  const dndOn = items.filter((i) => i.dnd && isOn(i.id));
   const lit = lights.filter((i) => isOn(i.id)).length;
   const open = covers.filter((i) => isOn(i.id)).length;
   const plugsOn = plugs.filter((i) => isOn(i.id)).length;
   const lightsW = items.filter((i) => i.domain === 'light').reduce((acc, i) => acc + lightWatts(i.id), 0);
   const total = items.reduce((acc, i) => acc + (i.power ? watts(i.power) || 0 : 0), 0) + lightsW;
-  summaryGroups = { lights, covers, plugs };
+  summaryGroups = { lights, covers, plugs, dnd: items.filter((i) => i.dnd) };
   const group = (key, cls, html) => `<button type="button" class="chip chip-btn ${cls} ${summaryOpen === key ? 'open' : ''}" data-group="${key}" aria-expanded="${summaryOpen === key}">${html}<em class="chev">${icon('down')}</em></button>`;
   const chips = [];
   chips.push(group('lights', lit ? 'lit' : '', lit ? `<i></i><b>${lit}</b> ${lit === 1 ? 'luz acesa' : 'luzes acesas'}` : '<i></i>Luzes apagadas'));
   if (covers.length) chips.push(group('covers', open ? 'sky' : '', open ? `<i></i><b>${open}</b> ${open === 1 ? 'estore aberto' : 'estores abertos'}` : '<i></i>Estores fechados'));
   if (plugs.length) chips.push(group('plugs', plugsOn ? 'lit' : '', plugsOn ? `<i></i><b>${plugsOn}</b> ${plugsOn === 1 ? 'tomada ligada' : 'tomadas ligadas'}` : '<i></i>Tomadas desligadas'));
+  if (dndOn.length) chips.push(group('dnd', 'dnd', `${icon('bellOff')}Não perturbe${dndOn.length > 1 ? ` <b>${dndOn.length}</b>` : `: ${escapeHtml(displayName(dndOn[0]))}`}`));
   if (energyToday && energyToday.kwh > 0) {
     const kwh = energyToday.kwh.toLocaleString('pt-PT', { maximumFractionDigits: energyToday.kwh < 10 ? 2 : 1 });
     const cost = energyToday.cost != null ? ` · <b>≈${energyToday.cost.toLocaleString('pt-PT', { style: 'currency', currency: 'EUR' })}</b>` : '';
@@ -719,7 +730,7 @@ function renderSummaryDetail() {
   const html = sorted.map((i) => {
     const area = currentRooms.find((r) => r.items.some((x) => x.id === i.id))?.name || '';
     return `<button type="button" class="sd-item ${isOn(i.id) ? 'on' : ''} ${unavailable(i.id) ? 'unavailable' : ''}" data-id="${escapeHtml(i.id)}" style="--glow:${glowOf(i.id)}">
-      <i></i><span class="sd-name">${escapeHtml(nameOf(i.id))}${isLocked(i.id) ? ` <span class="sd-lock">${icon('lock')}</span>` : ''}</span>
+      <i></i><span class="sd-name">${escapeHtml(displayName(i))}${isLocked(i.id) ? ` <span class="sd-lock">${icon('lock')}</span>` : ''}</span>
       <span class="sd-state">${escapeHtml(stateText(i))}</span><small>${escapeHtml(area)}</small></button>`;
   }).join('');
   if (box.innerHTML !== html) box.innerHTML = html;
@@ -776,7 +787,7 @@ async function refreshRain() {
 }
 
 // Modo demonstração: uma tarde de chuva inventada.
-let demoRainSettings = { enabled: false, level: 'heavy', announce: true };
+let demoRainSettings = { enabled: false, level: 'heavy', announce: true, reopen: 'sun', reopen_from: '08:00', reopen_to: '20:00' };
 function demoRain(path, body) {
   if (path === '/rain-settings') Object.assign(demoRainSettings, body);
   const now = new Date();
@@ -949,7 +960,7 @@ function updateWeatherSheet(force) {
 function renderRainAuto() {
   const box = $('#sheet-body .wx-auto');
   if (!box) return;
-  const s = rain?.settings || { enabled: false, level: 'heavy', announce: true };
+  const s = rain?.settings || { enabled: false, level: 'heavy', announce: true, reopen: 'sun', reopen_from: '08:00', reopen_to: '20:00' };
   const ev = rain?.event || {};
   const dnd = Object.entries(states).find(([id, st]) => /^switch\..*nao_perturbe$/.test(id) && st.state === 'on');
   const since = ev.active && ev.since ? new Date(ev.since * 1000).toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }) : '';
@@ -966,6 +977,12 @@ function renderRainAuto() {
         <span class="extra-text"><b>Aviso pela Alexa</b><small>“Fechando janelas devido a mau tempo”${dnd ? ` · <span class="warn-text">o Echo está em Não perturbe e pode não falar</span>` : ''}</small></span>
         <button class="switch ${s.announce ? 'on' : ''}" type="button" role="switch" aria-checked="${s.announce}" aria-label="Aviso pela Alexa" id="rain-announce"><i></i></button>
       </div>
+      <div class="extra-row plain"><span class="extra-text"><b>Reabrir quando passar</b><small>${s.reopen === 'window' ? `Só se a chuva acabar entre as ${s.reopen_from} e as ${s.reopen_to}; fora disso ficam fechados.` : 'Só se a chuva acabar com sol acima do horizonte; de noite ficam fechados.'}</small></span></div>
+      <div class="seg">${[['sun', 'Enquanto houver sol'], ['window', 'Horário']].map(([k, l]) => `<button type="button" class="${(s.reopen || 'sun') === k ? 'sel' : ''}" data-reopen="${k}">${l}</button>`).join('')}</div>
+      ${s.reopen === 'window' ? `<div class="reopen-times">
+        <label class="pill time-pill">das <input type="time" id="reopen-from" value="${s.reopen_from}" aria-label="Reabrir a partir das"></label>
+        <label class="pill time-pill">às <input type="time" id="reopen-to" value="${s.reopen_to}" aria-label="Reabrir até às"></label>
+      </div>` : ''}
       ${ev.active ? `<p class="wx-event">${icon('rain')}<span>Estores fechados pela chuva desde as ${since}</span></p>` : ''}
     </div>`;
   const save = async (patch) => {
@@ -975,6 +992,10 @@ function renderRainAuto() {
   $('#rain-enabled', box).addEventListener('click', () => save({ enabled: !s.enabled }));
   $('#rain-announce', box).addEventListener('click', () => save({ announce: !s.announce }));
   for (const b of box.querySelectorAll('[data-level]')) b.addEventListener('click', () => save({ level: b.dataset.level }));
+  for (const b of box.querySelectorAll('[data-reopen]')) b.addEventListener('click', () => save({ reopen: b.dataset.reopen }));
+  for (const [id, key] of [['#reopen-from', 'reopen_from'], ['#reopen-to', 'reopen_to']]) {
+    $(id, box)?.addEventListener('change', (e) => { if (e.target.value) save({ [key]: e.target.value }); });
+  }
   const conn = $('#sheet-body .wx-conn');
   if (conn && !conn.childElementCount) {
     conn.innerHTML = `<p class="note">${ha.ws ? 'Ligado ao Home Assistant.' : 'Sem ligação ao Home Assistant. A tentar de novo…'} Previsão: Open-Meteo.</p>
@@ -1076,6 +1097,7 @@ function openSheet(item) {
   extrasShown = -1;
   unlockAsk = false;
   timerDraft = { action: null, minutes: 30, at: '' };
+  sheet.classList.toggle('wide', item === 'weather');
   if (item === 'settings') buildSettings();
   else if (item === 'weather') buildWeather();
   else if (item.room) buildRoom(item.room);
@@ -1237,7 +1259,7 @@ function buildCover(item) {
 
 function buildSwitch(item) {
   const body = $('#sheet-body');
-  body.innerHTML = `<button class="big-toggle" type="button"></button><div class="stat-row"></div>`;
+  body.innerHTML = `<button class="big-toggle" type="button"></button>${item.dnd ? '<p class="note dnd-note"></p>' : ''}<div class="stat-row"></div>`;
   $('.big-toggle', body).addEventListener('click', () => primaryAction(item));
   const stats = [];
   for (const e of registry.byDevice.get(registry.entities.find((x) => x.entity_id === item.id)?.device_id) || []) {
@@ -1443,9 +1465,9 @@ function updateSheet() {
   const s = states[item.id];
   if (!s) { closeSheet(); return; }
   const on = isOn(item.id);
-  $('#sheet-title').textContent = nameOf(item.id);
+  $('#sheet-title').textContent = displayName(item);
   $('#sheet-sub').textContent = stateText(item);
-  icEl.innerHTML = icon(iconFor(item.domain, nameOf(item.id)));
+  icEl.innerHTML = icon(itemIcon(item));
   icEl.classList.toggle('on', on);
   icEl.style.setProperty('--glow', glowOf(item.id));
   power.hidden = item.domain === 'cover' || item.domain === 'switch';
@@ -1464,7 +1486,13 @@ function updateSheet() {
     if (!dragging) sheetControls.setVisual?.(s.attributes.current_position ?? (s.state === 'closed' ? 0 : 100));
   } else {
     const btn = $('#sheet-body .big-toggle');
-    if (btn) { btn.classList.toggle('on', on); btn.innerHTML = `${icon('power')}<span>${on ? 'Ligado' : 'Desligado'}</span>`; }
+    if (btn && item.dnd) {
+      btn.classList.toggle('on', on); btn.classList.add('dnd');
+      btn.innerHTML = `${icon(on ? 'bellOff' : 'bell')}<span>${on ? 'Não perturbe ligado' : 'Não perturbe desligado'}</span>`;
+      const note = $('#sheet-body .dnd-note');
+      const txt = on ? 'Sem anúncios nem notificações (o aviso de chuva também não toca). Toca para voltar a ouvir.' : 'Anúncios e notificações tocam normalmente. Toca para silenciar.';
+      if (note && note.textContent !== txt) note.textContent = txt;
+    } else if (btn) { btn.classList.toggle('on', on); btn.innerHTML = `${icon('power')}<span>${on ? 'Ligado' : 'Desligado'}</span>`; }
     const row = $('#sheet-body .stat-row');
     if (row) {
       const labels = { power: 'Agora', energy: 'Energia', voltage: 'Tensão', current: 'Corrente' };

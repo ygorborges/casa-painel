@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import time
@@ -376,6 +377,13 @@ async def api_rain_settings(request: web.Request) -> web.Response:
         cur["level"] = body["level"]
     if "announce" in body:
         cur["announce"] = bool(body["announce"])
+    if body.get("reopen") in ("sun", "window"):
+        cur["reopen"] = body["reopen"]
+    for k in ("reopen_from", "reopen_to"):
+        if k in body:
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(body[k])):
+                raise web.HTTPBadRequest(text="hora inválida (HH:MM)")
+            cur[k] = body[k]
     request.app["state"]["rain"] = cur
     save_state(request.app["state"])
     log.info("Automação de chuva: %s", cur)
