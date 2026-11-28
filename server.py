@@ -156,12 +156,13 @@ def load_state() -> dict:
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         return {"locks": list(data.get("locks", [])), "timers": list(data.get("timers", [])),
-                "as_lights": list(data.get("as_lights", [])), "critical": list(data.get("critical", []))}
+                "as_lights": list(data.get("as_lights", [])), "critical": list(data.get("critical", [])),
+                "rain": dict(data.get("rain", {})), "rain_event": dict(data.get("rain_event", {}))}
     except FileNotFoundError:
-        return {"locks": [], "timers": [], "as_lights": [], "critical": []}
+        return {"locks": [], "timers": [], "as_lights": [], "critical": [], "rain": {}, "rain_event": {}}
     except Exception as exc:
         log.error("estado.json ilegível (%s); a começar vazio", exc)
-        return {"locks": [], "timers": [], "as_lights": [], "critical": []}
+        return {"locks": [], "timers": [], "as_lights": [], "critical": [], "rain": {}, "rain_event": {}}
 
 
 UNLOCK_WORD = "desbloquear"  # equipamento crítico só se desbloqueia com esta palavra
@@ -349,11 +350,42 @@ async def on_startup(app: web.Application) -> None:
     # Corrige sozinho o IP das Tapo quando o router os baralha (ex.: depois de uma falta de luz).
     from tapo_ip import TapoIpKeeper
     app["tapo_task"] = asyncio.create_task(TapoIpKeeper(app["api"], HA_URL, ha_token).run())
+    # Previsão de chuva e automação de mau tempo (estores, luzes, aviso pela Alexa).
+    from rain import Rain
+    app["rain"] = Rain(app, HA_URL, ha_token, save_state)
+    app["rain_task"] = asyncio.create_task(app["rain"].run())
+
+
+async def api_rain(request: web.Request) -> web.Response:
+    await require_auth(request)
+    rain = request.app["rain"]
+    try:
+        await rain.refresh()
+    except Exception as exc:
+        rain.error = str(exc)
+    return web.json_response(rain.public())
+
+
+async def api_rain_settings(request: web.Request) -> web.Response:
+    await require_auth(request)
+    body = await request.json()
+    cur = request.app["rain"].settings()
+    if "enabled" in body:
+        cur["enabled"] = bool(body["enabled"])
+    if body.get("level") in ("moderate", "heavy"):
+        cur["level"] = body["level"]
+    if "announce" in body:
+        cur["announce"] = bool(body["announce"])
+    request.app["state"]["rain"] = cur
+    save_state(request.app["state"])
+    log.info("Automação de chuva: %s", cur)
+    return web.json_response(request.app["rain"].public())
 
 
 async def on_cleanup(app: web.Application) -> None:
     app["timer_task"].cancel()
     app["tapo_task"].cancel()
+    app["rain_task"].cancel()
     await app["api"].close()
     await app["session"].close()
 
@@ -376,6 +408,8 @@ def make_app() -> web.Application:
     app.router.add_post("/_casa/api/locks", api_lock)
     app.router.add_post("/_casa/api/as-light", api_as_light)
     app.router.add_post("/_casa/api/critical", api_critical)
+    app.router.add_get("/_casa/api/rain", api_rain)
+    app.router.add_post("/_casa/api/rain-settings", api_rain_settings)
     app.router.add_post("/_casa/api/timers", api_timer_add)
     app.router.add_delete("/_casa/api/timers/{tid}", api_timer_delete)
     app.router.add_static("/_casa/", STATIC, append_version=False)

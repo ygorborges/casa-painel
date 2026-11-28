@@ -37,6 +37,13 @@ Modo demonstração, sem login: `http://localhost:8440/?demo`. Usa `static/demo.
 
 Ficam em `data/estado.json` (fora do git), valendo para todos os aparelhos. API: `GET /_casa/api/state`, `POST /_casa/api/locks`, `POST /_casa/api/critical`, `POST /_casa/api/as-light`, `POST /_casa/api/timers`, `DELETE /_casa/api/timers/<id>`, todas exigindo um token válido do HA (conferido no próprio HA).
 
+## Chuva
+
+- Por baixo da saudação, uma frase com a chuva das próximas horas ("Chuva leve até às 17h", "Sem chuva nas próximas 12 horas"). Tocar nela, ou no tempo, abre a folha **Tempo**.
+- **Tempo**: 7 dias, intensidade da chuva hora a hora (leve < 2,5 mm/h, moderada < 7,6, forte a partir daí) e a probabilidade de chuva; tocar numa barra mostra essa hora.
+- Previsão do [Open-Meteo](https://open-meteo.com) (`rain.py`), para as coordenadas da casa configuradas no HA arredondadas a 2 casas decimais (~1 km), renovada a cada 10 min. API: `GET /_casa/api/rain`.
+- **Fechar estores com chuva** (desligado por padrão; `POST /_casa/api/rain-settings`): quando a chuva do quarto de hora atual ou do seguinte chega ao nível escolhido (moderada ou forte), fecha os estores abertos, acende as luzes apagadas das mesmas divisões (incluindo tomadas marcadas como luz) e anuncia pela Alexa (primeira entidade `notify.*_anunciar`): "Fechando janelas devido a mau tempo". Quando a chuva passa (menos de 0,3 mm/h na hora seguinte, e pelo menos 30 min depois de fechar) e o sol ainda está acima do horizonte, reabre os estores que fechou e apaga as luzes que acendeu. Se passar já de noite, fica tudo como está. Aparelhos bloqueados nunca são mexidos. Um Echo em "Não perturbe" pode não dizer o aviso.
+
 ## IP das tomadas TP-Link
 
 `tapo_ip.py` vigia as entradas TP-Link do HA e, se uma tomada mudou de IP (o router baralha os endereços depois de uma falta de luz), tenta corrigir o host pelo MAC (tabela ARP). Nas versões recentes do HA o "Reconfigurar" pede as credenciais TP-Link; nesse caso o fluxo é cancelado e fica só um aviso no log, e quem corrige é a descoberta do próprio HA. Reservar o IP de cada tomada no router evita o problema.

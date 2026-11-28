@@ -738,8 +738,253 @@ $('#summary-detail').addEventListener('click', (e) => {
   if (item) openSheet(item);
 });
 
+const weatherState = () => states['weather.casa'] || Object.entries(states).find(([id]) => id.startsWith('weather.'))?.[1];
+
+/* ---------- chuva (previsão Open-Meteo pelo servidor da app) ---------- */
+
+let rain = null;                 // resposta de /_casa/api/rain
+const rainView = { day: null, hour: null };
+// Intensidade em mm/h. Escala usual: leve < 2,5; moderada < 7,6; forte ≥ 7,6.
+const LEVEL_MM = { moderate: 2.5, heavy: 7.6 };
+const rainLevel = (mm) => (mm < 0.1 ? null : mm < LEVEL_MM.moderate ? 'Leve' : mm < LEVEL_MM.heavy ? 'Moderada' : 'Forte');
+// Altura da barra: cada nível ocupa um terço do gráfico (como no iPhone).
+function rainY(mm) {
+  if (mm <= 0) return 0;
+  if (mm < LEVEL_MM.moderate) return (mm / LEVEL_MM.moderate) * 33.3;
+  if (mm < LEVEL_MM.heavy) return 33.3 + ((mm - LEVEL_MM.moderate) / (LEVEL_MM.heavy - LEVEL_MM.moderate)) * 33.3;
+  return Math.min(100, 66.6 + ((mm - LEVEL_MM.heavy) / 12) * 33.4);
+}
+
+async function apiJson(method, path, body) {
+  if (DEMO) return demoRain(path, body);
+  const token = await accessToken();
+  const res = await fetch('/_casa/api' + path, {
+    method,
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error((await res.text()) || 'HTTP ' + res.status);
+  return res.json();
+}
+
+async function refreshRain() {
+  try {
+    rain = await apiJson('GET', '/rain');
+    renderForecastLine();
+    if (sheetItem === 'weather') updateWeatherSheet(true);
+  } catch { /* sem previsão: a frase fica escondida */ }
+}
+
+// Modo demonstração: uma tarde de chuva inventada.
+let demoRainSettings = { enabled: false, level: 'heavy', announce: true };
+function demoRain(path, body) {
+  if (path === '/rain-settings') Object.assign(demoRainSettings, body);
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const start = new Date(now); start.setHours(0, 0, 0, 0); start.setDate(start.getDate() - 1);
+  const hourly = [], q15 = [];
+  for (let i = 0; i < 24 * 8; i++) {
+    const d = new Date(start.getTime() + i * 3600e3);
+    const day = Math.floor(i / 24), h = d.getHours();
+    const bump = (c, w, a) => a * Math.exp(-((h - c) ** 2) / (2 * w * w));
+    const mm = day === 1 ? bump(now.getHours(), 1.6, 3.2) : day === 3 ? bump(9, 2, 9) : day === 5 ? bump(17, 1.2, 1.2) : 0;
+    hourly.push({ t: stamp(d), mm: Math.round(mm * 10) / 10, prob: Math.round(Math.min(95, mm * 25 + 5)), code: mm > 0.1 ? 61 : 3 });
+    for (let k = 0; k < 4; k++) q15.push({ t: stamp(new Date(d.getTime() + k * 900e3)), mm: Math.round(mm / 4 * 100) / 100 });
+  }
+  return { forecast: { hourly, q15 }, settings: { ...demoRainSettings }, event: {}, levels: LEVEL_MM, now: stamp(now) };
+}
+
+const hourOf = (t) => +t.slice(11, 13);
+function rainNowIndex() {
+  const h = rain?.forecast?.hourly || [];
+  const now = rain?.now || '';
+  let idx = -1;
+  for (let i = 0; i < h.length; i++) if (h[i].t <= now) idx = i;
+  return idx;
+}
+
+// Frase das próximas horas, por baixo da saudação.
+function forecastSentence() {
+  const h = rain?.forecast?.hourly;
+  const i0 = rainNowIndex();
+  if (!h || i0 < 0) return null;
+  const next = h.slice(i0, i0 + 12);
+  const wet = (x) => x.mm >= 0.1;
+  const worst = (arr) => rainLevel(Math.max(...arr.map((x) => x.mm)))?.toLowerCase();
+  if (wet(next[0])) {
+    const end = next.findIndex((x) => !wet(x));
+    const span = end < 0 ? next : next.slice(0, end);
+    return end < 0 ? `Chuva ${worst(span)} nas próximas horas` : `Chuva ${worst(span)} até às ${hourOf(next[end].t)}h`;
+  }
+  const first = next.findIndex(wet);
+  if (first > 0) {
+    const rest = next.slice(first);
+    const stop = rest.findIndex((x) => !wet(x));
+    const span = stop < 0 ? rest : rest.slice(0, stop);
+    const prob = Math.max(...span.map((x) => x.prob ?? 0));
+    return `Chuva ${worst(span)} a partir das ${hourOf(next[first].t)}h${prob ? ` · ${prob} %` : ''}`;
+  }
+  return 'Sem chuva nas próximas 12 horas';
+}
+
+function renderForecastLine() {
+  const el = $('#forecast-line');
+  const text = forecastSentence();
+  el.hidden = !text;
+  if (!text) return;
+  const ev = rain?.event;
+  const html = `${icon(/^Sem/.test(text) ? 'cloud' : 'rain')}<span>${escapeHtml(text)}${ev?.active ? ' · estores fechados pela chuva' : ''}</span>`;
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+
+function rainDays() {
+  const h = rain?.forecast?.hourly || [];
+  const today = (rain?.now || '').slice(0, 10);
+  const days = [...new Set(h.map((x) => x.t.slice(0, 10)))].filter((d) => d >= today).slice(0, 7);
+  return { days, today };
+}
+
+function buildWeather() {
+  const body = $('#sheet-body');
+  rainView.day = null; rainView.hour = null;
+  body.innerHTML = `
+    <div class="wx">
+      <div class="wx-days" role="tablist"></div>
+      <div class="wx-head"><small class="wx-when"></small><strong class="wx-level"></strong><span class="wx-what"></span></div>
+      <div class="wx-chart" aria-label="Intensidade da chuva por hora">
+        <div class="wx-bands"><span>Forte</span><span>Moderada</span><span>Leve</span></div>
+        <div class="wx-bars"></div>
+      </div>
+      <div class="wx-ticks"><span>00</span><span>06</span><span>12</span><span>18</span></div>
+      <div class="wx-sub"><b>Probabilidade de chuva</b><small class="wx-prob-day"></small></div>
+      <div class="wx-prob"></div>
+      <div class="wx-ticks"><span>00</span><span>06</span><span>12</span><span>18</span></div>
+      <p class="wx-note" hidden></p>
+    </div>
+    <div class="wx-auto"></div>
+    <div class="wx-conn"></div>`;
+  $('.wx-days', body).addEventListener('click', (e) => {
+    const b = e.target.closest('[data-day]');
+    if (!b) return;
+    rainView.day = b.dataset.day; rainView.hour = null;
+    updateWeatherSheet(true);
+  });
+  $('.wx-bars', body).addEventListener('click', (e) => {
+    const b = e.target.closest('[data-h]');
+    if (!b) return;
+    rainView.hour = +b.dataset.h;
+    updateWeatherSheet(true);
+  });
+  if (!rain) refreshRain();
+  sheetControls = { wxKey: '' };
+}
+
+function updateWeatherSheet(force) {
+  const body = $('#sheet-body');
+  if (!$('.wx', body)) return;
+  const h = rain?.forecast?.hourly;
+  const note = $('.wx-note', body);
+  if (!h) { note.hidden = false; note.textContent = rain?.error ? 'Previsão indisponível de momento.' : 'A carregar a previsão…'; renderRainAuto(); return; }
+  const { days, today } = rainDays();
+  if (!rainView.day || !days.includes(rainView.day)) rainView.day = days[0];
+  const dayRows = h.filter((x) => x.t.startsWith(rainView.day));
+  const nowHour = rainView.day === today ? hourOf(rain.now) : -1;
+  if (rainView.hour === null) {
+    const firstWet = dayRows.find((x) => x.mm >= 0.1 && hourOf(x.t) >= Math.max(0, nowHour));
+    rainView.hour = nowHour >= 0 ? (dayRows[nowHour]?.mm >= 0.1 || !firstWet ? nowHour : hourOf(firstWet.t)) : firstWet ? hourOf(firstWet.t) : 12;
+  }
+  const key = [rain.fetched, rainView.day, rainView.hour, JSON.stringify(rain.settings), JSON.stringify(rain.event)].join('|');
+  if (!force && sheetControls.wxKey === key) return;
+  sheetControls.wxKey = key;
+  note.hidden = true;
+
+  // Dias
+  const wd = ['D', 'S', 'T', 'Q', 'Q', 'S', 'S'];
+  $('.wx-days', body).innerHTML = days.map((d) => {
+    const dt = new Date(d + 'T12:00');
+    const wetDay = h.some((x) => x.t.startsWith(d) && x.mm >= 0.1);
+    return `<button type="button" class="wx-day ${d === rainView.day ? 'sel' : ''}" data-day="${d}" role="tab" aria-selected="${d === rainView.day}">
+      <small>${wd[dt.getDay()]}</small><b>${dt.getDate()}</b><i class="${wetDay ? 'wet' : ''}"></i></button>`;
+  }).join('');
+
+  // Hora escolhida
+  const sel = dayRows.find((x) => hourOf(x.t) === rainView.hour) || dayRows[0];
+  const lvl = rainLevel(sel.mm);
+  const pad = (n) => String(n).padStart(2, '0');
+  const dLabel = new Date(rainView.day + 'T12:00').toLocaleDateString('pt-PT', { weekday: 'long', day: 'numeric', month: 'long' });
+  $('.wx-when', body).textContent = `${dLabel} · ${pad(rainView.hour)}:00 – ${pad((rainView.hour + 1) % 24)}:00`;
+  $('.wx-level', body).textContent = lvl || 'Sem chuva';
+  $('.wx-what', body).textContent = lvl
+    ? `${sel.mm.toLocaleString('pt-PT', { maximumFractionDigits: 1 })} mm${sel.prob != null ? ` · ${sel.prob} % de probabilidade` : ''}`
+    : sel.prob != null ? `${sel.prob} % de probabilidade` : '';
+
+  // Barras de intensidade
+  $('.wx-bars', body).innerHTML = dayRows.map((x) => {
+    const hh = hourOf(x.t);
+    const cls = [hh < nowHour ? 'past' : '', hh === rainView.hour ? 'sel' : '', hh === nowHour ? 'now' : ''].join(' ');
+    return `<button type="button" class="wx-bar ${cls}" data-h="${hh}" aria-label="${pad(hh)}h: ${rainLevel(x.mm) || 'sem chuva'}"><i style="height:${rainY(x.mm).toFixed(1)}%"></i></button>`;
+  }).join('');
+
+  // Probabilidade (SVG)
+  const probs = dayRows.map((x) => x.prob ?? 0);
+  $('.wx-prob-day', body).textContent = `máx. ${Math.max(...probs)} %`;
+  const W = 240, H = 90, step = W / 24;
+  const pts = probs.map((p, i) => `${(i * step + step / 2).toFixed(1)},${(H - (p / 100) * H).toFixed(1)}`);
+  const pastW = nowHour > 0 ? nowHour * step : 0;
+  $('.wx-prob', body).innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+      <defs><pattern id="wx-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="6" class="wx-hatch-line"/></pattern></defs>
+      ${[25, 50, 75].map((p) => `<line x1="0" x2="${W}" y1="${H - (p / 100) * H}" y2="${H - (p / 100) * H}" class="wx-grid"/>`).join('')}
+      ${pastW ? `<rect x="0" y="0" width="${pastW}" height="${H}" fill="url(#wx-hatch)"/>` : ''}
+      <polygon points="${step / 2},${H} ${pts.join(' ')} ${W - step / 2},${H}" class="wx-area"/>
+      <polyline points="${pts.join(' ')}" class="wx-line"/>
+      <line x1="${rainView.hour * step + step / 2}" x2="${rainView.hour * step + step / 2}" y1="0" y2="${H}" class="wx-cursor"/>
+    </svg>
+    <div class="wx-prob-axis"><span>100 %</span><span>50 %</span><span>0 %</span></div>`;
+  renderRainAuto();
+}
+
+// Automação de mau tempo (corre no servidor da app)
+function renderRainAuto() {
+  const box = $('#sheet-body .wx-auto');
+  if (!box) return;
+  const s = rain?.settings || { enabled: false, level: 'heavy', announce: true };
+  const ev = rain?.event || {};
+  const dnd = Object.entries(states).find(([id, st]) => /^switch\..*nao_perturbe$/.test(id) && st.state === 'on');
+  const since = ev.active && ev.since ? new Date(ev.since * 1000).toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }) : '';
+  box.innerHTML = `
+    <div class="extra-row">
+      <span class="extra-icon">${icon('blinds')}</span>
+      <span class="extra-text"><b>Fechar estores com chuva</b><small>Fecha os estores, acende as luzes dessas divisões e avisa pela Alexa. Reabre quando passar, se ainda for dia.</small></span>
+      <button class="switch ${s.enabled ? 'on' : ''}" type="button" role="switch" aria-checked="${s.enabled}" aria-label="Fechar estores com chuva" id="rain-enabled"><i></i></button>
+    </div>
+    <div class="extra-block ${s.enabled ? '' : 'disabled'}">
+      <div class="extra-row plain"><span class="extra-text"><b>A partir de chuva</b></span></div>
+      <div class="seg">${[['moderate', 'Moderada'], ['heavy', 'Forte']].map(([k, l]) => `<button type="button" class="${s.level === k ? 'sel' : ''}" data-level="${k}">${l}</button>`).join('')}</div>
+      <div class="extra-row plain">
+        <span class="extra-text"><b>Aviso pela Alexa</b><small>“Fechando janelas devido a mau tempo”${dnd ? ` · <span class="warn-text">o Echo está em Não perturbe e pode não falar</span>` : ''}</small></span>
+        <button class="switch ${s.announce ? 'on' : ''}" type="button" role="switch" aria-checked="${s.announce}" aria-label="Aviso pela Alexa" id="rain-announce"><i></i></button>
+      </div>
+      ${ev.active ? `<p class="wx-event">${icon('rain')}<span>Estores fechados pela chuva desde as ${since}</span></p>` : ''}
+    </div>`;
+  const save = async (patch) => {
+    navigator.vibrate?.(8);
+    try { rain = await apiJson('POST', '/rain-settings', patch); updateWeatherSheet(true); renderForecastLine(); } catch (e) { toast('Não deu: ' + e.message); }
+  };
+  $('#rain-enabled', box).addEventListener('click', () => save({ enabled: !s.enabled }));
+  $('#rain-announce', box).addEventListener('click', () => save({ announce: !s.announce }));
+  for (const b of box.querySelectorAll('[data-level]')) b.addEventListener('click', () => save({ level: b.dataset.level }));
+  const conn = $('#sheet-body .wx-conn');
+  if (conn && !conn.childElementCount) {
+    conn.innerHTML = `<p class="note">${ha.ws ? 'Ligado ao Home Assistant.' : 'Sem ligação ao Home Assistant. A tentar de novo…'} Previsão: Open-Meteo.</p>
+      <button class="link-btn" type="button" id="logout">${icon('logout')}<span>Sair neste aparelho</span></button>`;
+    $('#logout', conn).addEventListener('click', logout);
+  }
+}
+
 function renderWeather() {
-  const w = states['weather.casa'] || Object.entries(states).find(([id]) => id.startsWith('weather.'))?.[1];
+  const w = weatherState();
   if (!w) return;
   const [ic, label] = WEATHER[w.state] || ['cloud', w.state];
   $('#weather-icon').innerHTML = icon(ic);
@@ -832,6 +1077,7 @@ function openSheet(item) {
   unlockAsk = false;
   timerDraft = { action: null, minutes: 30, at: '' };
   if (item === 'settings') buildSettings();
+  else if (item === 'weather') buildWeather();
   else if (item.room) buildRoom(item.room);
   else if (item.domain === 'light') buildLight(item);
   else if (item.domain === 'cover') buildCover(item);
@@ -852,7 +1098,7 @@ $('#sheet-close').addEventListener('click', closeSheet);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && sheetItem) closeSheet(); });
 $('#sheet-power').innerHTML = icon('power');
 $('#sheet-power').addEventListener('click', () => {
-  if (!sheetItem || sheetItem === 'settings') return;
+  if (!sheetItem || typeof sheetItem === 'string') return;
   if (sheetItem.room) roomToggle(sheetItem.room); else primaryAction(sheetItem);
 });
 
@@ -1166,7 +1412,7 @@ function renderExtras(item) {
 function updateSheet() {
   const item = sheetItem;
   if (item?.room) { $('#sheet-body').classList.remove('locked'); updateRoomSheet(item.room); return; }
-  if (item !== 'settings' && item) {
+  if (typeof item !== 'string' && item) {
     if (extrasShown !== extras.version) { extrasShown = extras.version; renderExtras(item); }
     else for (const el of document.querySelectorAll('#sheet-extras .tm-left')) el.textContent = timeLeft(+el.dataset.due);
     const locked = isLocked(item.id);
@@ -1183,6 +1429,15 @@ function updateSheet() {
     $('#sheet-sub').textContent = ha.ws ? 'Ligado' : 'Sem ligação';
     icEl.innerHTML = icon('home'); icEl.classList.remove('on');
     power.hidden = true;
+    return;
+  }
+  if (item === 'weather') {
+    const w = weatherState();
+    $('#sheet-title').textContent = 'Tempo';
+    $('#sheet-sub').textContent = w ? `${typeof w.attributes.temperature === 'number' ? Math.round(w.attributes.temperature) + '° · ' : ''}${(WEATHER[w.state] || [, w.state])[1]}` : '';
+    icEl.innerHTML = icon(w ? (WEATHER[w.state] || ['cloud'])[0] : 'cloud'); icEl.classList.remove('on');
+    power.hidden = true;
+    updateWeatherSheet();
     return;
   }
   const s = states[item.id];
@@ -1225,7 +1480,8 @@ function updateSheet() {
   }
 }
 
-$('#weather').addEventListener('click', () => openSheet('settings'));
+$('#weather').addEventListener('click', () => openSheet('weather'));
+$('#forecast-line').addEventListener('click', () => openSheet('weather'));
 
 /* ---------- arranque e religação ---------- */
 
@@ -1281,6 +1537,7 @@ async function start() {
     await ha.subscribe({ type: 'subscribe_entities' }, (ev) => { applyDiff(ev); scheduleRender(); });
     refreshExtras();
     refreshEnergy();
+    refreshRain();
     setStatus('online');
     $('#loading').hidden = true;
     $('#login').hidden = true;
@@ -1314,6 +1571,7 @@ renderClock();
 setInterval(renderClock, 30_000);
 setInterval(scheduleRender, 15_000); // contagem dos temporizadores
 setInterval(() => { if (document.visibilityState === 'visible') refreshEnergy(); }, 5 * 60_000);
+setInterval(() => { if (document.visibilityState === 'visible') refreshRain(); }, 10 * 60_000);
 setInterval(() => { if (ha.ws && document.visibilityState === 'visible') refreshExtras(); }, 15_000);
 renderScenes();
 start();
