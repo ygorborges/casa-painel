@@ -25,6 +25,11 @@ LEVELS = {"moderate": 2.5, "heavy": 7.6}
 DRY = 0.3                  # abaixo disto conta como "parou"
 MIN_CLOSED = 30 * 60       # fica fechado pelo menos 30 min antes de pensar em reabrir
 ANNOUNCE_CLOSE = "Fechando janelas devido a mau tempo"
+# Alerta visual ao fechar: script.piscar_luzes_aviso do HA (só pisca as que estiverem acesas).
+FLASH_SCRIPT = "script.piscar_luzes_aviso"
+FLASH_LIGHTS = ["light.hall_luz_do_corredor", "light.hall_luz_da_entrada"]
+FLASH_COLOR = [255, 0, 0]
+FLASH_SECONDS = 2
 ANNOUNCE_OPEN = "A chuva passou. Reabrindo as janelas"
 
 # reopen: "sun" = reabre se a chuva passar com o sol acima do horizonte;
@@ -156,6 +161,17 @@ class Rain:
         except Exception as exc:
             log.warning("Aviso pela Alexa falhou: %s", exc)
 
+    async def _flash(self, locks):
+        """Pisca a vermelho as luzes do hall acesas (script do HA, repõe o estado depois)."""
+        luzes = [e for e in FLASH_LIGHTS if e not in locks]
+        if not luzes:
+            return
+        try:
+            await self._service("script", "turn_on", {"entity_id": FLASH_SCRIPT, "variables": {
+                "luzes": luzes, "cor": FLASH_COLOR, "segundos": FLASH_SECONDS}})
+        except Exception as exc:
+            log.warning("Piscar as luzes falhou: %s", exc)
+
     async def _close(self, why):
         locks = set(self.st["locks"])
         states = await self._ha("GET", "/api/states")
@@ -178,6 +194,7 @@ class Rain:
         log.info("Chuva (%s): a fechar %s e a acender %s", why, covers or "nenhum estore", lights or "nenhuma luz")
         if covers or lights:
             await self._announce(ANNOUNCE_CLOSE)
+            await self._flash(locks)
         if covers:
             await self._service("cover", "close_cover", {"entity_id": covers})
         for e in lights:
