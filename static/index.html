@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="pt">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Casa</title>
+  <meta name="theme-color" content="#0d0e12" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f3efe7" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Casa">
+  <link rel="icon" href="/_casa/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/_casa/icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Manrope:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/_casa/styles.css">
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="top">
+      <div class="top-text">
+        <p class="eyebrow" id="date"></p>
+        <h1 id="greeting">Casa</h1>
+      </div>
+      <button class="weather" id="weather" type="button" aria-label="Tempo e ligação">
+        <span class="weather-icon" id="weather-icon"></span>
+        <span class="weather-text">
+          <strong id="weather-temp">—</strong>
+          <small id="weather-cond"></small>
+        </span>
+        <span class="status-dot" id="status" title="A ligar…"></span>
+      </button>
+    </header>
+
+    <section class="summary" id="summary" aria-live="polite"></section>
+    <section class="summary-detail" id="summary-detail" hidden></section>
+    <section class="scenes" id="scenes"></section>
+    <main id="rooms" class="rooms"></main>
+
+    <section class="state-screen" id="login" hidden>
+      <div class="login-card">
+        <div class="login-mark" id="login-mark"></div>
+        <h2>Casa</h2>
+        <p>Entra com a tua conta do Home Assistant. Só é preciso uma vez em cada aparelho.</p>
+        <button class="btn-primary" id="login-btn" type="button">Entrar</button>
+      </div>
+    </section>
+
+    <section class="state-screen" id="loading">
+      <div class="loader"><span></span><span></span><span></span></div>
+    </section>
+  </div>
+
+  <div class="sheet-backdrop" id="backdrop" hidden></div>
+  <section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden>
+    <div class="sheet-grip"></div>
+    <header class="sheet-head">
+      <span class="sheet-icon" id="sheet-icon"></span>
+      <div class="sheet-titles">
+        <h3 id="sheet-title"></h3>
+        <p id="sheet-sub"></p>
+      </div>
+      <button class="round-btn" id="sheet-power" type="button" aria-label="Ligar ou desligar"></button>
+      <button class="round-btn ghost" id="sheet-close" type="button" aria-label="Fechar"></button>
+    </header>
+    <div class="sheet-body" id="sheet-body"></div>
+    <div class="sheet-extras" id="sheet-extras"></div>
+  </section>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+
+  <script type="module" src="/_casa/app.js"></script>
+</body>
+</html>
