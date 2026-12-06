@@ -10,7 +10,8 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Casa">
   <link rel="icon" href="/_casa/icon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="/_casa/icon.svg">
+  <link rel="apple-touch-icon" href="/_casa/icon-192.png">
+  <link rel="manifest" href="/_casa/manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Manrope:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -24,6 +25,19 @@
         <h1 id="greeting">Casa</h1>
         <button class="forecast-line" id="forecast-line" type="button" hidden></button>
       </div>
+      <div class="top-actions">
+      <button class="fs-btn" id="fullscreen" type="button" aria-label="Ecrã: tela cheia e tamanho" aria-haspopup="true" aria-expanded="false"></button>
+      <div class="view-menu" id="view-menu" role="menu" hidden>
+        <button class="vm-row" id="vm-fs" type="button" role="menuitemcheckbox"></button>
+        <div class="vm-size">
+          <span class="vm-label">Tamanho</span>
+          <div class="vm-stepper">
+            <button class="vm-step" id="vm-minus" type="button" aria-label="Diminuir">A−</button>
+            <button class="vm-val" id="vm-val" type="button" aria-label="Repor tamanho">100 %</button>
+            <button class="vm-step big" id="vm-plus" type="button" aria-label="Aumentar">A+</button>
+          </div>
+        </div>
+      </div>
       <button class="weather" id="weather" type="button" aria-label="Tempo e ligação">
         <span class="weather-icon" id="weather-icon"></span>
         <span class="weather-text">
@@ -32,6 +46,7 @@
         </span>
         <span class="status-dot" id="status" title="A ligar…"></span>
       </button>
+      </div>
     </header>
 
     <section class="summary" id="summary" aria-live="polite"></section>

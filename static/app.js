@@ -4,7 +4,7 @@ const $ = (sel, el = document) => el.querySelector(sel);
 const CLIENT_ID = location.origin + '/';
 const AUTH_KEY = 'casa.auth';
 // Ordem das divisões (nomes das áreas do HA, sem maiúsculas); as que não estão aqui vêm depois, por ordem alfabética.
-const AREA_ORDER = ['sala', 'sala de estar', 'cozinha', 'quarto', 'escritório', 'casa de banho', 'hall', 'lavandaria', 'despensa', 'garagem'];
+const AREA_ORDER = ['hall', 'sala', 'sala de estar', 'cozinha', 'quarto', 'escritório', 'casa de banho', 'lavandaria', 'despensa', 'garagem'];
 const DOMAINS = ['light', 'cover', 'switch'];
 
 /* ---------- autenticação (login do próprio Home Assistant) ---------- */
@@ -197,12 +197,13 @@ let backoff = 1000;
 const pendingIds = new Set();
 
 function applyDiff(ev) {
-  if (ev.a) for (const [id, s] of Object.entries(ev.a)) states[id] = { state: s.s, attributes: s.a || {} };
+  if (ev.a) for (const [id, s] of Object.entries(ev.a)) states[id] = { state: s.s, attributes: s.a || {}, lc: s.lc };
   if (ev.c) for (const [id, d] of Object.entries(ev.c)) {
     const cur = states[id];
     if (!cur) continue;
     if (d['+']) {
       if (d['+'].s !== undefined) cur.state = d['+'].s;
+      if (d['+'].lc !== undefined) cur.lc = d['+'].lc;
       if (d['+'].a) Object.assign(cur.attributes, d['+'].a);
     }
     if (d['-']?.a) for (const k of d['-'].a) delete cur.attributes[k];
@@ -250,7 +251,10 @@ function model() {
 
 /* ---------- bloqueios e temporizadores (guardados no servidor da app) ---------- */
 
-const extras = { locks: new Set(), timers: [], asLights: new Set(), critical: new Set(), offset: 0, version: 0 };
+const extras = { locks: new Set(), timers: [], asLights: new Set(), critical: new Set(), loops: {}, offset: 0, version: 0 };
+// Transição suave (corre no servidor da app): { entity_id: { speed } }.
+const loopOf = (id) => extras.loops[id]?.speed || null;
+const LOOP_SPEEDS = [['slow', 'Lenta'], ['medium', 'Média'], ['fast', 'Rápida']];
 const isLocked = (id) => extras.locks.has(id);
 const isCritical = (id) => extras.critical.has(id);
 const UNLOCK_WORD = 'desbloquear';
@@ -267,18 +271,19 @@ let extrasSig = '';
 function applyExtras(data) {
   if (data.now) extras.offset = data.now * 1000 - Date.now();
   // A releitura a cada 15 s não redesenha o painel se nada mudou (não apaga o que se está a escrever).
-  const sig = JSON.stringify([data.locks, data.timers, data.as_lights, data.critical]);
+  const sig = JSON.stringify([data.locks, data.timers, data.as_lights, data.critical, data.loops]);
   if (sig === extrasSig) return;
   extrasSig = sig;
   extras.locks = new Set(data.locks);
   extras.timers = data.timers;
   extras.asLights = new Set(data.as_lights || []);
   extras.critical = new Set(data.critical || []);
+  extras.loops = data.loops || {};
   extras.version++;
   scheduleRender();
 }
 
-const demoExtras = { locks: [], timers: [], as_lights: [], critical: [] };
+const demoExtras = { locks: [], timers: [], as_lights: [], critical: [], loops: {} };
 async function api(method, path, body) {
   if (DEMO) {
     if (path === '/locks') {
@@ -296,10 +301,12 @@ async function api(method, path, body) {
       if (body.light) demoExtras.as_lights.push(body.entity_id);
     } else if (path === '/timers' && method === 'POST') {
       demoExtras.timers.push({ id: Math.random().toString(36).slice(2), ...body });
+    } else if (path === '/loops') {
+      for (const id of body.entity_ids) { if (body.speed) demoExtras.loops[id] = { speed: body.speed, colors: body.colors || null }; else delete demoExtras.loops[id]; }
     } else if (path.startsWith('/timers/')) {
       demoExtras.timers = demoExtras.timers.filter((t) => t.id !== path.slice(8));
     }
-    const data = { locks: [...demoExtras.locks], timers: [...demoExtras.timers].sort((a, b) => a.due - b.due), as_lights: [...demoExtras.as_lights], critical: [...demoExtras.critical], now: Date.now() / 1000 };
+    const data = { locks: [...demoExtras.locks], timers: [...demoExtras.timers].sort((a, b) => a.due - b.due), as_lights: [...demoExtras.as_lights], critical: [...demoExtras.critical], loops: { ...demoExtras.loops }, now: Date.now() / 1000 };
     applyExtras(data);
     return data;
   }
@@ -319,12 +326,16 @@ function refreshExtras() { api('GET', '/state').catch(() => {}); }
 
 // Consumo e custo de hoje, a partir do painel de Energia do HA (fonte "Rede elétrica" e o preço lá configurado).
 let energyToday = null;
+let energyGrid = null;           // { stat, price } da fonte "Rede elétrica" do painel de Energia
 async function refreshEnergy() {
-  if (DEMO || !ha.ws) return;
+  if (DEMO) { energyToday = { kwh: 3.42, cost: 3.42 * DEMO_PRICE }; energyGrid = { stat: 'demo', price: DEMO_PRICE, devices: [] }; scheduleRender(); return; }
+  if (!ha.ws) return;
   try {
     const prefs = await ha.send({ type: 'energy/get_prefs' });
     const grid = (prefs?.energy_sources || []).find((s) => s.type === 'grid' && s.stat_energy_from);
-    if (!grid) { energyToday = null; return; }
+    if (!grid) { energyToday = null; energyGrid = null; return; }
+    energyGrid = { stat: grid.stat_energy_from, price: grid.number_energy_price ?? null,
+      devices: (prefs.device_consumption || []).filter((d) => d.stat_consumption).map((d) => ({ stat: d.stat_consumption, name: d.name || null })) };
     const res = await ha.send({
       type: 'recorder/statistic_during_period',
       statistic_id: grid.stat_energy_from,
@@ -395,12 +406,10 @@ function fmtWatts(w) {
   return Math.round(w).toLocaleString('pt-PT') + ' W';
 }
 
-// Lâmpadas RGBW em integrações de nuvem: o HA repete a última cor enviada e não lê a da lâmpada,
-// que volta ao branco depois de um corte de energia. Em modo RGBW a cor não é confirmada.
-const colorUnconfirmed = (id) => {
-  const a = states[id]?.attributes;
-  return !!a && a.color_mode === 'rgbw' && (a.supported_color_modes || []).includes('rgbw');
-};
+// As lâmpadas AiDot (RGBW) mostravam a última cor enviada pelo HA, mesmo depois de voltarem ao
+// branco. Desde 2026-12-05 o servidor da app lê o que elas reportam e acerta o HA (lights.py),
+// por isso a cor deixou de ser marcada como "não confirmada".
+const colorUnconfirmed = () => false;
 
 function glowOf(id) {
   const s = states[id];
@@ -417,7 +426,7 @@ function glowOf(id) {
 function stateText(item) {
   const s = states[item.id];
   if (unavailable(item.id)) return 'Indisponível';
-  if (item.domain === 'light') return s.state === 'on' ? `${brightnessPct(s)} % · ${fmtEst(lightWatts(item.id))}${colorUnconfirmed(item.id) ? ' · cor não confirmada' : ''}` : 'Desligada';
+  if (item.domain === 'light') return s.state === 'on' ? `${brightnessPct(s)} % · ${loopOf(item.id) ? 'transição suave' : fmtEst(lightWatts(item.id))}` : 'Desligada';
   if (item.domain === 'cover') {
     const pos = s.attributes.current_position;
     if (s.state === 'opening') return 'A abrir…';
@@ -539,7 +548,7 @@ function buildRoom(areaId) {
     const min = Math.max(...temps.map((id) => states[id].attributes.min_color_temp_kelvin || 2000));
     const max = Math.min(...temps.map((id) => states[id].attributes.max_color_temp_kelvin || 6500));
     const temp = rangeControl('Tom de todas', 'temp', min, max, (v) => (v < 3300 ? 'Quente' : v < 4800 ? 'Neutro' : 'Frio') + ` · ${v} K`,
-      (v) => roomService(areaId, 'turn_on', { color_temp_kelvin: v }, supportsTemp));
+      (v) => { stopLoops(ids.filter(supportsTemp)); return roomService(areaId, 'turn_on', { color_temp_kelvin: v }, supportsTemp); });
     body.appendChild(temp.wrap);
     sheetControls.temp = temp;
   }
@@ -555,10 +564,14 @@ function buildRoom(areaId) {
       b.className = 'swatch';
       b.style.setProperty('--c', hsCss(hs));
       b.setAttribute('aria-label', `Cor ${hs[0]}°`);
-      b.addEventListener('click', () => { navigator.vibrate?.(6); roomService(areaId, 'turn_on', { hs_color: hs }, supportsColor); });
+      b.addEventListener('click', () => { navigator.vibrate?.(6); stopLoops(ids.filter(supportsColor)); roomService(areaId, 'turn_on', { hs_color: hs }, supportsColor); });
       grid.appendChild(b);
     }
     body.appendChild(wrap);
+    const loop = loopControl(areaId === ALL ? 'Transição suave na casa toda' : 'Transição suave em todas', () => roomLights(areaId).filter((id) => supportsColor(id) && !isLocked(id)));
+    body.appendChild(loop.wrap);
+    sheetControls.loop = loop;
+    sheetControls.loopIds = () => roomLights(areaId).filter(supportsColor);
   }
 }
 
@@ -583,6 +596,11 @@ function updateRoomSheet(areaId) {
   if (litBulbs.length) sheetControls.bright?.set(avg(litBulbs.map((id) => brightnessPct(states[id]))));
   const litTemps = lit.filter((id) => states[id].attributes.color_mode === 'color_temp' && states[id].attributes.color_temp_kelvin);
   if (litTemps.length) sheetControls.temp?.set(avg(litTemps.map((id) => states[id].attributes.color_temp_kelvin)));
+  if (sheetControls.loop) {
+    const cfgs = (sheetControls.loopIds() || []).map((id) => extras.loops[id] || null);
+    const same = cfgs.length && cfgs.every((c) => c && c.speed === cfgs[0].speed && sameColors(c.colors, cfgs[0].colors));
+    sheetControls.loop.set(same ? cfgs[0] : null);
+  }
   for (const b of sheetControls.lights?.children || []) {
     const on = isOn(b.dataset.id);
     b.classList.toggle('on', on);
@@ -675,6 +693,7 @@ function updateTile(item) {
   const locked = isLocked(item.id);
   el.classList.toggle('locked', locked);
   el.classList.toggle('critical', locked && isCritical(item.id));
+  el.classList.toggle('looping', on && !!loopOf(item.id));
   const next = timersOf(item.id)[0];
   const badges = [];
   if (locked) badges.push(`<span class="badge" title="${isCritical(item.id) ? 'Equipamento crítico: desbloqueia com a palavra-chave' : 'Estado bloqueado'}">${icon('lock')}</span>`);
@@ -709,7 +728,7 @@ function renderSummary(rooms) {
   if (energyToday && energyToday.kwh > 0) {
     const kwh = energyToday.kwh.toLocaleString('pt-PT', { maximumFractionDigits: energyToday.kwh < 10 ? 2 : 1 });
     const cost = energyToday.cost != null ? ` · <b>≈${energyToday.cost.toLocaleString('pt-PT', { style: 'currency', currency: 'EUR' })}</b>` : '';
-    chips.push(`<span class="chip pow" title="Aparelhos medidos e luzes estimadas, desde a meia-noite"><i></i><b>≈${kwh} kWh</b> hoje${cost}</span>`);
+    chips.push(`<button type="button" class="chip chip-btn pow" data-energy title="Aparelhos medidos e luzes estimadas, desde a meia-noite. Toca para ver o histórico."><i></i><b>≈${kwh} kWh</b> hoje${cost}<em class="chev">${icon('chart')}</em></button>`);
   }
   if (total >= 1) chips.push(`<span class="chip pow" title="${lightsW ? `Inclui ${fmtEst(lightsW)} estimados das luzes` : ''}"><i></i><b>${lightsW ? '≈' : ''}${fmtWatts(total)}</b> agora</span>`);
   const html = chips.join('');
@@ -737,6 +756,7 @@ function renderSummaryDetail() {
 }
 
 $('#summary').addEventListener('click', (e) => {
+  if (e.target.closest('[data-energy]')) { navigator.vibrate?.(6); openSheet('energy'); return; }
   const b = e.target.closest('[data-group]');
   if (!b) return;
   navigator.vibrate?.(6);
@@ -754,7 +774,7 @@ const weatherState = () => states['weather.casa'] || Object.entries(states).find
 /* ---------- chuva (previsão Open-Meteo pelo servidor da app) ---------- */
 
 let rain = null;                 // resposta de /_casa/api/rain
-const rainView = { day: null, hour: null };
+const rainView = { day: null, hour: null, tab: (() => { try { return localStorage.getItem('casa.wxTab') === 'fc' ? 'fc' : 'rain'; } catch { return 'rain'; } })() };
 // Intensidade em mm/h. Escala usual: leve < 2,5; moderada < 7,6; forte ≥ 7,6.
 const LEVEL_MM = { moderate: 2.5, heavy: 7.6 };
 const rainLevel = (mm) => (mm < 0.1 ? null : mm < LEVEL_MM.moderate ? 'Leve' : mm < LEVEL_MM.heavy ? 'Moderada' : 'Forte');
@@ -783,6 +803,7 @@ async function refreshRain() {
     rain = await apiJson('GET', '/rain');
     renderForecastLine();
     if (sheetItem === 'weather') updateWeatherSheet(true);
+    if (sheetItem === 'alerts') { sheetControls.alertsKey = ''; renderAlerts(); }
   } catch { /* sem previsão: a frase fica escondida */ }
 }
 
@@ -800,10 +821,19 @@ function demoRain(path, body) {
     const day = Math.floor(i / 24), h = d.getHours();
     const bump = (c, w, a) => a * Math.exp(-((h - c) ** 2) / (2 * w * w));
     const mm = day === 1 ? bump(now.getHours(), 1.6, 3.2) : day === 3 ? bump(9, 2, 9) : day === 5 ? bump(17, 1.2, 1.2) : 0;
-    hourly.push({ t: stamp(d), mm: Math.round(mm * 10) / 10, prob: Math.round(Math.min(95, mm * 25 + 5)), code: mm > 0.1 ? 61 : 3 });
+    const temp = 11 + day * 0.6 + 5 * Math.sin(((h - 9) / 24) * 2 * Math.PI) - mm;
+    hourly.push({ t: stamp(d), mm: Math.round(mm * 10) / 10, prob: Math.round(Math.min(95, mm * 25 + 5)), code: mm > 0.1 ? 61 : h > 10 && h < 16 ? 2 : 3,
+      temp: Math.round(temp * 10) / 10, feels: Math.round((temp - 2) * 10) / 10, wind: Math.round(8 + 10 * Math.abs(Math.sin(i / 7))), gust: Math.round(18 + 22 * Math.abs(Math.sin(i / 7))),
+      hum: 70 + Math.round(mm * 5), cloud: mm > 0.1 ? 95 : 50, day: h >= 8 && h < 18 ? 1 : 0 });
     for (let k = 0; k < 4; k++) q15.push({ t: stamp(new Date(d.getTime() + k * 900e3)), mm: Math.round(mm / 4 * 100) / 100 });
   }
-  return { forecast: { hourly, q15 }, settings: { ...demoRainSettings }, event: {}, levels: LEVEL_MM, now: stamp(now) };
+  const daily = [];
+  for (let k = 0; k < 8; k++) {
+    const rows = hourly.slice(k * 24, k * 24 + 24);
+    daily.push({ d: rows[0].t.slice(0, 10), code: rows.some((x) => x.mm > 0.1) ? 61 : 2, max: Math.max(...rows.map((x) => x.temp)), min: Math.min(...rows.map((x) => x.temp)),
+      mm: rows.reduce((a, x) => a + x.mm, 0), prob: Math.max(...rows.map((x) => x.prob)), wind: Math.max(...rows.map((x) => x.wind)), sunrise: rows[0].t.slice(0, 10) + 'T07:58', sunset: rows[0].t.slice(0, 10) + 'T17:04' });
+  }
+  return { forecast: { hourly, q15, daily }, settings: { ...demoRainSettings }, event: {}, levels: LEVEL_MM, now: stamp(now) };
 }
 
 const hourOf = (t) => +t.slice(11, 13);
@@ -859,7 +889,24 @@ function rainDays() {
 function buildWeather() {
   const body = $('#sheet-body');
   rainView.day = null; rainView.hour = null;
+  body.dataset.tab = rainView.tab;
   body.innerHTML = `
+    <div class="seg wx-tabs" role="tablist">
+      <button type="button" data-tab="rain" role="tab">${icon('rain')}<span>Chuva</span></button>
+      <button type="button" data-tab="fc" role="tab">${icon('partly')}<span>Previsão</span></button>
+    </div>
+    <div class="wxf">
+      <div class="wxf-days" role="tablist"></div>
+      <div class="wx-head"><small class="wx-when"></small><strong class="wxf-temp"></strong><span class="wxf-what"></span></div>
+      <div class="wx-sub"><b>Temperatura</b><small class="wxf-range"></small></div>
+      <div class="wxf-chart"></div>
+      <div class="wxf-icons"></div>
+      <div class="wx-sub"><b>Vento</b><small class="wxf-wind-day"></small></div>
+      <div class="wxf-wind"></div>
+      <div class="wx-ticks"><span>00</span><span>06</span><span>12</span><span>18</span></div>
+      <p class="wx-note wxf-note" hidden></p>
+    </div>
+    <div class="wxf-week"></div>
     <div class="wx">
       <div class="wx-days" role="tablist"></div>
       <div class="wx-head"><small class="wx-when"></small><strong class="wx-level"></strong><span class="wx-what"></span></div>
@@ -875,6 +922,29 @@ function buildWeather() {
     </div>
     <div class="wx-auto"></div>
     <div class="wx-conn"></div>`;
+  $('.wx-tabs', body).addEventListener('click', (e) => {
+    const b = e.target.closest('[data-tab]');
+    if (!b || b.dataset.tab === rainView.tab) return;
+    rainView.tab = b.dataset.tab;
+    try { localStorage.setItem('casa.wxTab', rainView.tab); } catch {}
+    updateWeatherSheet(true);
+  });
+  const pickDay = (e) => {
+    const b = e.target.closest('[data-day]');
+    if (!b) return;
+    rainView.day = b.dataset.day; rainView.hour = null;
+    updateWeatherSheet(true);
+  };
+  $('.wxf-days', body).addEventListener('click', pickDay);
+  $('.wxf-week', body).addEventListener('click', pickDay);
+  const pickHour = (e) => {
+    const b = e.target.closest('[data-h]');
+    if (!b) return;
+    rainView.hour = +b.dataset.h;
+    updateWeatherSheet(true);
+  };
+  $('.wxf-chart', body).addEventListener('click', pickHour);
+  $('.wxf-wind', body).addEventListener('click', pickHour);
   $('.wx-days', body).addEventListener('click', (e) => {
     const b = e.target.closest('[data-day]');
     if (!b) return;
@@ -896,7 +966,12 @@ function updateWeatherSheet(force) {
   if (!$('.wx', body)) return;
   const h = rain?.forecast?.hourly;
   const note = $('.wx-note', body);
-  if (!h) { note.hidden = false; note.textContent = rain?.error ? 'Previsão indisponível de momento.' : 'A carregar a previsão…'; renderRainAuto(); return; }
+  if (!h) {
+    note.hidden = false; note.textContent = rain?.error ? 'Previsão indisponível de momento.' : 'A carregar a previsão…';
+    const fn = $('.wxf-note', body); fn.hidden = false; fn.textContent = note.textContent;
+    body.dataset.tab = rainView.tab;
+    renderRainAuto(); return;
+  }
   const { days, today } = rainDays();
   if (!rainView.day || !days.includes(rainView.day)) rainView.day = days[0];
   const dayRows = h.filter((x) => x.t.startsWith(rainView.day));
@@ -905,10 +980,16 @@ function updateWeatherSheet(force) {
     const firstWet = dayRows.find((x) => x.mm >= 0.1 && hourOf(x.t) >= Math.max(0, nowHour));
     rainView.hour = nowHour >= 0 ? (dayRows[nowHour]?.mm >= 0.1 || !firstWet ? nowHour : hourOf(firstWet.t)) : firstWet ? hourOf(firstWet.t) : 12;
   }
-  const key = [rain.fetched, rainView.day, rainView.hour, JSON.stringify(rain.settings), JSON.stringify(rain.event)].join('|');
+  const key = [rain.fetched, rainView.tab, rainView.day, rainView.hour, JSON.stringify(rain.settings), JSON.stringify(rain.event)].join('|');
   if (!force && sheetControls.wxKey === key) return;
   sheetControls.wxKey = key;
   note.hidden = true;
+  body.dataset.tab = rainView.tab;
+  for (const b of body.querySelectorAll('.wx-tabs [data-tab]')) {
+    b.classList.toggle('sel', b.dataset.tab === rainView.tab);
+    b.setAttribute('aria-selected', b.dataset.tab === rainView.tab);
+  }
+  renderForecastTab(days, today, dayRows, nowHour);
 
   // Dias
   const wd = ['D', 'S', 'T', 'Q', 'Q', 'S', 'S'];
@@ -924,7 +1005,7 @@ function updateWeatherSheet(force) {
   const lvl = rainLevel(sel.mm);
   const pad = (n) => String(n).padStart(2, '0');
   const dLabel = new Date(rainView.day + 'T12:00').toLocaleDateString('pt-PT', { weekday: 'long', day: 'numeric', month: 'long' });
-  $('.wx-when', body).textContent = `${dLabel} · ${pad(rainView.hour)}:00 – ${pad((rainView.hour + 1) % 24)}:00`;
+  $('.wx .wx-when', body).textContent = `${dLabel} · ${pad(rainView.hour)}:00 – ${pad((rainView.hour + 1) % 24)}:00`;
   $('.wx-level', body).textContent = lvl || 'Sem chuva';
   $('.wx-what', body).textContent = lvl
     ? `${sel.mm.toLocaleString('pt-PT', { maximumFractionDigits: 1 })} mm${sel.prob != null ? ` · ${sel.prob} % de probabilidade` : ''}`
@@ -1004,6 +1085,416 @@ function renderRainAuto() {
   }
 }
 
+/* ---------- previsão do tempo (aba "Previsão" da folha Tempo) ---------- */
+
+// Códigos WMO do Open-Meteo → ícone e texto.
+function wmo(code, day = 1) {
+  const c = +code;
+  if (c === 0) return [day ? 'sun' : 'moon', 'Céu limpo'];
+  if (c === 1) return [day ? 'partly' : 'moon', 'Quase limpo'];
+  if (c === 2) return ['partly', 'Pouco nublado'];
+  if (c === 3) return ['cloud', 'Nublado'];
+  if (c === 45 || c === 48) return ['fog', 'Nevoeiro'];
+  if (c >= 51 && c <= 57) return ['rain', 'Chuvisco'];
+  if (c === 61) return ['rain', 'Chuva fraca'];
+  if (c === 63) return ['rain', 'Chuva'];
+  if (c === 65) return ['rain', 'Chuva forte'];
+  if (c === 66 || c === 67) return ['rain', 'Chuva gelada'];
+  if (c >= 71 && c <= 77) return ['snow', 'Neve'];
+  if (c >= 80 && c <= 82) return ['rain', c === 82 ? 'Aguaceiros fortes' : 'Aguaceiros'];
+  if (c === 85 || c === 86) return ['snow', 'Aguaceiros de neve'];
+  if (c >= 95) return ['storm', c === 95 ? 'Trovoada' : 'Trovoada com granizo'];
+  return ['cloud', '—'];
+}
+const deg = (v) => (typeof v === 'number' ? `${Math.round(v)}°` : '—');
+const kmh = (v) => (typeof v === 'number' ? `${Math.round(v)} km/h` : '—');
+
+function renderForecastTab(days, today, dayRows, nowHour) {
+  const body = $('#sheet-body');
+  const wrap = $('.wxf', body);
+  if (!wrap) return;
+  const fnote = $('.wxf-note', body);
+  const daily = rain?.forecast?.daily || [];
+  const hasTemp = dayRows.some((x) => typeof x.temp === 'number');
+  fnote.hidden = hasTemp;
+  if (!hasTemp) { fnote.textContent = 'A carregar a previsão…'; return; }
+  const pad = (n) => String(n).padStart(2, '0');
+  const dayOf = (d) => daily.find((x) => x.d === d);
+  const wd = ['D', 'S', 'T', 'Q', 'Q', 'S', 'S'];
+
+  // Dias (com ícone e máx./mín.)
+  $('.wxf-days', body).innerHTML = days.map((d) => {
+    const dt = new Date(d + 'T12:00');
+    const dd = dayOf(d);
+    return `<button type="button" class="wxf-day ${d === rainView.day ? 'sel' : ''}" data-day="${d}" role="tab" aria-selected="${d === rainView.day}">
+      <small>${d === today ? 'Hoje' : wd[dt.getDay()]}</small>${icon(wmo(dd?.code).at(0))}<b>${deg(dd?.max)}</b><em>${deg(dd?.min)}</em></button>`;
+  }).join('');
+
+  // Hora escolhida
+  const sel = dayRows.find((x) => hourOf(x.t) === rainView.hour) || dayRows[0];
+  const [, label] = wmo(sel.code, sel.day);
+  const dLabel = new Date(rainView.day + 'T12:00').toLocaleDateString('pt-PT', { weekday: 'long', day: 'numeric', month: 'long' });
+  $('.wxf .wx-when', body).textContent = `${dLabel} · ${pad(rainView.hour)}:00`;
+  $('.wxf-temp', body).innerHTML = `${icon(wmo(sel.code, sel.day)[0])}<span>${deg(sel.temp)}</span>`;
+  const bits = [label];
+  if (typeof sel.feels === 'number' && Math.round(sel.feels) !== Math.round(sel.temp)) bits.push(`sensação ${deg(sel.feels)}`);
+  if (typeof sel.wind === 'number') bits.push(`vento ${kmh(sel.wind)}${typeof sel.gust === 'number' && sel.gust > sel.wind + 10 ? ` (rajadas ${Math.round(sel.gust)})` : ''}`);
+  if (typeof sel.hum === 'number') bits.push(`humidade ${sel.hum} %`);
+  $('.wxf-what', body).textContent = bits.join(' · ');
+
+  // Gráfico de temperatura (SVG)
+  const temps = dayRows.map((x) => (typeof x.temp === 'number' ? x.temp : null));
+  const valid = temps.filter((v) => v !== null);
+  const lo = Math.floor(Math.min(...valid)) - 1, hi = Math.ceil(Math.max(...valid)) + 1;
+  const dd = dayOf(rainView.day);
+  $('.wxf-range', body).textContent = dd ? `máx. ${deg(dd.max)} · mín. ${deg(dd.min)}` : '';
+  const W = 240, H = 100, step = W / 24, top = 14;
+  const y = (v) => top + (1 - (v - lo) / Math.max(1, hi - lo)) * (H - top - 4);
+  const pts = temps.map((v, i) => (v === null ? null : [i * step + step / 2, y(v)])).filter(Boolean);
+  const line = pts.map(([px, py]) => `${px.toFixed(1)},${py.toFixed(1)}`).join(' ');
+  const pastW = nowHour > 0 ? nowHour * step : 0;
+  const labels = dayRows.map((x, i) => (i % 3 === 0 && typeof x.temp === 'number'
+    ? `<span style="left:${((i * step + step / 2) / W) * 100}%;top:${(y(x.temp) / H) * 100}%">${Math.round(x.temp)}°</span>` : '')).join('');
+  $('.wxf-chart', body).innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <pattern id="wxf-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="6" class="wx-hatch-line"/></pattern>
+        <linearGradient id="wxf-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" class="wxf-g1"/><stop offset="1" class="wxf-g2"/></linearGradient>
+      </defs>
+      ${pastW ? `<rect x="0" y="0" width="${pastW}" height="${H}" fill="url(#wxf-hatch)"/>` : ''}
+      <polygon points="${pts[0][0]},${H} ${line} ${pts.at(-1)[0]},${H}" fill="url(#wxf-grad)"/>
+      <polyline points="${line}" class="wxf-line"/>
+      <line x1="${rainView.hour * step + step / 2}" x2="${rainView.hour * step + step / 2}" y1="0" y2="${H}" class="wx-cursor"/>
+    </svg>
+    <div class="wxf-labels">${labels}</div>
+    <div class="wxf-hit">${dayRows.map((x) => `<button type="button" data-h="${hourOf(x.t)}" aria-label="${pad(hourOf(x.t))}h: ${deg(x.temp)}"></button>`).join('')}</div>`;
+  $('.wxf-icons', body).innerHTML = dayRows.filter((_, i) => i % 3 === 0)
+    .map((x) => `<span class="${hourOf(x.t) < nowHour - 2 ? 'past' : ''}">${icon(wmo(x.code, x.day)[0])}<small>${pad(hourOf(x.t))}h</small></span>`).join('');
+
+  // Vento (barras; rajadas mais claras por trás)
+  const gmax = Math.max(30, ...dayRows.map((x) => x.gust ?? x.wind ?? 0));
+  const wmax = Math.max(...dayRows.map((x) => x.wind ?? 0));
+  const gtop = Math.max(...dayRows.map((x) => x.gust ?? 0));
+  $('.wxf-wind-day', body).textContent = `máx. ${kmh(wmax)}${gtop ? ` · rajadas ${Math.round(gtop)}` : ''}`;
+  $('.wxf-wind', body).innerHTML = dayRows.map((x) => {
+    const hh = hourOf(x.t);
+    const cls = [hh < nowHour ? 'past' : '', hh === rainView.hour ? 'sel' : ''].join(' ');
+    return `<button type="button" class="wxf-wbar ${cls}" data-h="${hh}" aria-label="${pad(hh)}h: vento ${kmh(x.wind)}">
+      <i class="g" style="height:${(((x.gust ?? 0) / gmax) * 100).toFixed(1)}%"></i><i style="height:${(((x.wind ?? 0) / gmax) * 100).toFixed(1)}%"></i></button>`;
+  }).join('');
+
+  // Próximos dias (lista com barra de temperatura)
+  const week = days.map(dayOf).filter(Boolean);
+  const wlo = Math.min(...week.map((x) => x.min)), whi = Math.max(...week.map((x) => x.max));
+  const pos = (v) => ((v - wlo) / Math.max(1, whi - wlo)) * 100;
+  const nowT = dayRows.find((x) => hourOf(x.t) === nowHour)?.temp;
+  const tm = (s) => (s ? s.slice(11, 16) : '');
+  $('.wxf-week', body).innerHTML = `
+    <div class="wxf-week-list">
+      ${week.map((x) => {
+        const dt = new Date(x.d + 'T12:00');
+        const name = x.d === today ? 'Hoje' : dt.toLocaleDateString('pt-PT', { weekday: 'short' }).replace('.', '');
+        const dot = x.d === today && typeof nowT === 'number' ? `<i class="dot" style="left:${pos(nowT)}%"></i>` : '';
+        return `<button type="button" class="wxf-row ${x.d === rainView.day ? 'sel' : ''}" data-day="${x.d}">
+          <b>${escapeHtml(name)}</b>${icon(wmo(x.code).at(0))}<small class="p">${x.prob >= 20 ? `${x.prob} %` : ''}</small>
+          <small>${deg(x.min)}</small><span class="bar"><i style="left:${pos(x.min)}%;right:${100 - pos(x.max)}%"></i>${dot}</span><small>${deg(x.max)}</small></button>`;
+      }).join('')}
+    </div>
+    ${dd?.sunrise ? `<div class="wxf-sun"><span>${icon('sunrise')}Nascer ${tm(dd.sunrise)}</span><span>${icon('sunset')}Pôr ${tm(dd.sunset)}</span>${typeof dd.mm === 'number' && dd.mm >= 0.1 ? `<span>${icon('drop')}${dd.mm.toLocaleString('pt-PT', { maximumFractionDigits: 1 })} mm</span>` : ''}</div>` : ''}`;
+}
+
+/* ---------- alertas (automações "<nome> terminou" do HA + chuva) ---------- */
+
+// Cada aviso do HA é um par automation.<base>_comecou / automation.<base>_terminou,
+// com o marcador input_boolean.<base>_a_funcionar. O interruptor liga/desliga o par.
+function alertList() {
+  return Object.keys(states).filter((id) => /^automation\..+_terminou$/.test(id)).map((id) => {
+    const base = id.slice(11, -9);
+    const start = `automation.${base}_comecou`, flag = `input_boolean.${base}_a_funcionar`;
+    const name = (states[id].attributes.friendly_name || base).replace(/\s+terminou$/i, '');
+    return { id, base, name, start: states[start] ? start : null, flag: states[flag] ? flag : null };
+  }).sort((a, b) => a.name.localeCompare(b.name, 'pt'));
+}
+function alertInfo(a) {
+  const n = a.name.toLowerCase();
+  if (/lavar|lavagem/.test(n)) return { icon: 'washer', text: 'Alexa e luzes do hall a azul quando a lavagem acaba.', run: 'A lavar' };
+  if (/p[ãa]o|panific/.test(n)) return { icon: 'bread', text: 'Alexa e luzes do hall a marrom quando o pão fica pronto.', run: 'A fazer pão' };
+  return { icon: 'bell', text: 'Alexa e luzes do hall quando acaba.', run: 'A funcionar' };
+}
+function demoAlerts() {
+  if (!DEMO || alertList().length) return;
+  const t = Date.now() / 1000;
+  states['automation.maquina_de_lavar_terminou'] = { state: 'on', attributes: { friendly_name: 'Máquina de lavar terminou' } };
+  states['automation.maquina_de_lavar_comecou'] = { state: 'on', attributes: { friendly_name: 'Máquina de lavar começou' } };
+  states['input_boolean.maquina_de_lavar_a_funcionar'] = { state: 'on', attributes: {}, lc: t - 2700 };
+  states['automation.panificadora_terminou'] = { state: 'off', attributes: { friendly_name: 'Panificadora terminou' } };
+  states['automation.panificadora_comecou'] = { state: 'off', attributes: { friendly_name: 'Panificadora começou' } };
+  states['input_boolean.panificadora_a_funcionar'] = { state: 'off', attributes: {} };
+}
+
+/* ---------- histórico de consumo (folha "Energia", aberta pelo chip de hoje) ---------- */
+
+const DEMO_PRICE = 0.163;
+const energyView = { month: null, day: null, data: {}, devs: {}, allDevs: false, loading: false };
+const monthKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+const eur = (v) => v.toLocaleString('pt-PT', { style: 'currency', currency: 'EUR' });
+const kwhTxt = (v) => v.toLocaleString('pt-PT', { maximumFractionDigits: v < 10 ? 2 : 1 });
+
+// Consumo por dia de um mês: [{ d: 'AAAA-MM-DD', kwh }]
+async function loadEnergyMonth(key) {
+  if (energyView.data[key] && key !== monthKey(new Date())) return energyView.data[key];
+  const [y, m] = key.split('-').map(Number);
+  const start = new Date(y, m - 1, 1), end = new Date(y, m, 1);
+  let rows = [];
+  if (DEMO) {
+    const today = new Date();
+    for (let d = new Date(start); d < end && d <= today; d.setDate(d.getDate() + 1)) {
+      const n = d.getDate();
+      const base = 3.2 + 1.6 * Math.abs(Math.sin(n * 1.7 + m)) + (d.getDay() % 6 === 0 ? 1.4 : 0);
+      rows.push({ d: `${key}-${String(n).padStart(2, '0')}`, kwh: +(d.toDateString() === today.toDateString() ? 3.42 : base).toFixed(2) });
+    }
+  } else {
+    const res = await ha.send({ type: 'recorder/statistics_during_period', start_time: start.toISOString(), end_time: end.toISOString(),
+      statistic_ids: [energyGrid.stat], period: 'day', types: ['change'] });
+    rows = (res?.[energyGrid.stat] || []).map((x) => {
+      const dt = new Date(typeof x.start === 'number' ? x.start : Date.parse(x.start));
+      return { d: `${monthKey(dt)}-${String(dt.getDate()).padStart(2, '0')}`, kwh: Math.max(0, x.change ?? 0) };
+    }).filter((r) => r.d.startsWith(key));   // o HA devolve também o dia que começa no fim do intervalo
+  }
+  energyView.data[key] = rows;
+  return rows;
+}
+
+// Nome e divisão de um aparelho do painel de Energia (pela entidade de energia e o dispositivo dela).
+function energyDeviceLabel(stat, given) {
+  const ent = registry?.entities.find((x) => x.entity_id === stat);
+  const dev = ent?.device_id ? registry.devices.get(ent.device_id) : null;
+  const area = registry?.areas.get(ent?.area_id || dev?.area_id)?.name || '';
+  const name = given || dev?.name_by_user || dev?.name || (states[stat]?.attributes.friendly_name || stat).replace(/\s*(energia( estimada)?|consumo de hoje)\s*$/i, '');
+  return { name, area };
+}
+
+// Consumo de cada aparelho num mês: [{ stat, name, area, kwh }], do maior para o menor.
+async function loadEnergyDevices(key) {
+  if (energyView.devs[key] && key !== monthKey(new Date())) return energyView.devs[key];
+  const [y, m] = key.split('-').map(Number);
+  let list = [];
+  if (DEMO) {
+    const days = (await loadEnergyMonth(key)).reduce((a, r) => a + r.kwh, 0);
+    const demo = [['Boiler', 'Despensa', 0.38], ['Aquecedor', 'Quarto', 0.22], ['Geladeira', 'Cozinha', 0.12], ['Computadores', 'Sala de Estar', 0.1],
+      ['Máquina de lavar', 'Cozinha', 0.07], ['Fita LED', 'Cozinha', 0.03], ['Luz da TV', 'Sala de Estar', 0.02], ['Luz do quarto', 'Quarto', 0.015]];
+    list = demo.map(([name, area, f], i) => ({ stat: 'demo' + i, name, area, kwh: +(days * f).toFixed(2) }));
+  } else if (energyGrid.devices?.length) {
+    const start = new Date(y, m - 1, 1), end = new Date(y, m, 1);
+    const ids = energyGrid.devices.map((d) => d.stat);
+    const res = await ha.send({ type: 'recorder/statistics_during_period', start_time: start.toISOString(), end_time: end.toISOString(),
+      statistic_ids: ids, period: 'month', types: ['change'] });
+    list = energyGrid.devices.map((d) => {
+      const kwh = (res?.[d.stat] || []).filter((x) => monthKey(new Date(typeof x.start === 'number' ? x.start : Date.parse(x.start))) === key)
+        .reduce((a, x) => a + Math.max(0, x.change ?? 0), 0);
+      return { stat: d.stat, ...energyDeviceLabel(d.stat, d.name), kwh };
+    });
+  }
+  list = list.filter((d) => d.kwh >= 0.005).sort((a, b) => b.kwh - a.kwh);
+  energyView.devs[key] = list;
+  return list;
+}
+
+function buildEnergy() {
+  energyView.month = monthKey(new Date());
+  energyView.day = null;
+  $('#sheet-body').innerHTML = `
+    <div class="en">
+     <div class="en-main">
+      <div class="en-nav">
+        <button type="button" class="round-btn ghost" data-step="-1" aria-label="Mês anterior">${icon('left')}</button>
+        <strong class="en-month"></strong>
+        <button type="button" class="round-btn ghost" data-step="1" aria-label="Mês seguinte">${icon('right')}</button>
+      </div>
+      <div class="en-kpi"></div>
+      <div class="en-sel"></div>
+      <div class="wx-sub"><b>Consumo por dia</b><small class="en-kwh-max"></small></div>
+      <div class="en-chart" data-kind="kwh"></div>
+      <div class="en-ticks"></div>
+      <div class="wx-sub"><b>Custo por dia</b><small class="en-eur-max"></small></div>
+      <div class="en-chart eur" data-kind="eur"></div>
+      <div class="en-ticks"></div>
+      <p class="note en-note"></p>
+     </div>
+     <div class="en-side">
+      <div class="wx-sub en-top-head"><b>Maiores consumidores</b><small class="en-top-sub"></small></div>
+      <div class="en-top"></div>
+     </div>
+    </div>`;
+  const body = $('#sheet-body');
+  $('.en-nav', body).addEventListener('click', (e) => {
+    const b = e.target.closest('[data-step]');
+    if (!b || b.disabled) return;
+    const [y, m] = energyView.month.split('-').map(Number);
+    energyView.month = monthKey(new Date(y, m - 1 + +b.dataset.step, 1));
+    energyView.day = null;
+    energyView.allDevs = false;
+    renderEnergy();
+  });
+  $('.en-top', body).addEventListener('click', (e) => {
+    if (!e.target.closest('[data-more]')) return;
+    energyView.allDevs = !energyView.allDevs;
+    renderEnergy();
+  });
+  for (const c of body.querySelectorAll('.en-chart')) c.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-d]');
+    if (!b) return;
+    energyView.day = energyView.day === b.dataset.d ? null : b.dataset.d;
+    renderEnergy();
+  });
+  renderEnergy();
+}
+
+async function renderEnergy() {
+  const body = $('#sheet-body');
+  if (!$('.en', body)) return;
+  const key = energyView.month;
+  const [y, m] = key.split('-').map(Number);
+  const nowKey = monthKey(new Date());
+  $('.en-month', body).textContent = new Date(y, m - 1, 15).toLocaleDateString('pt-PT', { month: 'long', year: 'numeric' });
+  $('[data-step="1"]', body).disabled = key >= nowKey;
+  const note = $('.en-note', body);
+  if (!energyGrid) { note.textContent = 'Sem dados de energia: falta a fonte "Rede elétrica" no painel de Energia do Home Assistant.'; return; }
+  let rows;
+  try { rows = await loadEnergyMonth(key); } catch (e) { note.textContent = 'Não deu para ler o histórico: ' + e.message; return; }
+  if (energyView.month !== key || !$('.en', body)) return;   // mudou de mês entretanto
+  const price = energyGrid.price;
+  const total = rows.reduce((a, r) => a + r.kwh, 0);
+  const days = rows.filter((r) => r.kwh > 0).length;
+  $('[data-step="-1"]', body).disabled = !rows.length && key < nowKey;
+  const isNow = key === nowKey;
+  const daysInMonth = new Date(y, m, 0).getDate();
+  const avg = days ? total / days : 0;
+  $('.en-kpi', body).innerHTML = rows.length ? `
+    <div class="en-kpi-main">
+      <small>${isNow ? 'Este mês até agora' : 'Total do mês'}</small>
+      <strong>≈${kwhTxt(total)} <span>kWh</span></strong>
+      ${price != null ? `<b class="en-kpi-eur">≈${eur(total * price)}</b>` : ''}
+    </div>
+    <div class="en-kpi-side">
+      <div><small>Média por dia</small><b>${kwhTxt(avg)} kWh${price != null ? ` · ${eur(avg * price)}` : ''}</b></div>
+      ${isNow && price != null && days ? `<div><small>Ao ritmo atual, o mês fecha em</small><b>≈${eur(avg * daysInMonth * price)}</b></div>` : `<div><small>Dias com registo</small><b>${days} de ${daysInMonth}</b></div>`}
+    </div>` : `<div class="en-kpi-main"><small>Sem registo neste mês</small></div>`;
+
+  // Gráficos: um slot por dia do mês
+  const byDay = Object.fromEntries(rows.map((r) => [r.d, r.kwh]));
+  const today = new Date();
+  const todayKey = `${nowKey}-${String(today.getDate()).padStart(2, '0')}`;
+  const slots = Array.from({ length: daysInMonth }, (_, i) => `${key}-${String(i + 1).padStart(2, '0')}`);
+  const max = Math.max(0.1, ...rows.map((r) => r.kwh));
+  for (const [kind, k] of [['kwh', 1], ['eur', price ?? 0]]) {
+    const chart = $(`.en-chart[data-kind="${kind}"]`, body);
+    const hidden = kind === 'eur' && price == null;
+    chart.hidden = hidden; chart.nextElementSibling.hidden = hidden; chart.previousElementSibling.hidden = hidden;
+    if (hidden) continue;
+    chart.innerHTML = `<div class="en-grid"><span></span><span></span><span></span></div>` + slots.map((d) => {
+      const v = byDay[d];
+      const cls = [d === energyView.day ? 'sel' : '', d === todayKey ? 'today' : '', v == null ? 'none' : ''].join(' ');
+      const label = v == null ? 'sem registo' : kind === 'kwh' ? `${kwhTxt(v)} kWh` : eur(v * k);
+      return `<button type="button" class="en-bar ${cls}" data-d="${d}" aria-label="Dia ${+d.slice(8)}: ${label}"><i style="height:${v == null ? 0 : Math.max(2, (v / max) * 100).toFixed(1)}%"></i></button>`;
+    }).join('');
+  }
+  $('.en-kwh-max', body).textContent = rows.length ? `máx. ${kwhTxt(max)} kWh` : '';
+  $('.en-eur-max', body).textContent = rows.length && price != null ? `máx. ${eur(max * price)}` : '';
+  const ticks = [1, 8, 15, 22, daysInMonth].map((n) => `<span style="left:${((n - 0.5) / daysInMonth) * 100}%">${n}</span>`).join('');
+  for (const t of body.querySelectorAll('.en-ticks')) t.innerHTML = ticks;
+
+  // Dia escolhido
+  const sel = energyView.day && byDay[energyView.day] != null ? energyView.day : null;
+  const selBox = $('.en-sel', body);
+  selBox.innerHTML = sel ? `<span>${escapeHtml(new Date(sel + 'T12:00').toLocaleDateString('pt-PT', { weekday: 'long', day: 'numeric', month: 'long' }))}${sel === todayKey ? ' (até agora)' : ''}</span>
+    <b>${kwhTxt(byDay[sel])} kWh${price != null ? ` · ${eur(byDay[sel] * price)}` : ''}</b>` : '<span>Toca num dia para ver o valor.</span>';
+  note.textContent = `Aparelhos medidos e luzes estimadas (não é o contador da casa toda).${price != null ? ` Custo a ${eur(price)}/kWh, o preço do painel de Energia.` : ''}`;
+
+  // Maiores consumidores do mês (aparelhos do painel de Energia do HA)
+  const top = $('.en-top', body), topHead = $('.en-top-head', body);
+  let devs = [];
+  try { devs = await loadEnergyDevices(key); } catch (e) { top.innerHTML = `<p class="note">Não deu para ler os aparelhos: ${escapeHtml(e.message)}</p>`; return; }
+  if (energyView.month !== key || !$('.en', body)) return;
+  topHead.hidden = top.hidden = !devs.length;
+  if (!devs.length) return;
+  const sum = devs.reduce((a, d) => a + d.kwh, 0);
+  const base = Math.max(total, sum);
+  const rest = total - sum;
+  const rowsTop = [...devs];
+  if (rest >= 0.05) rowsTop.push({ stat: '_rest', name: 'Resto (não atribuído)', area: '', kwh: rest, rest: true });
+  const LIMIT = 6;
+  const shown = energyView.allDevs ? rowsTop : rowsTop.slice(0, LIMIT);
+  const maxDev = rowsTop[0].kwh || 1;
+  $('.en-top-sub', body).textContent = isNow ? 'este mês até agora' : 'no mês';
+  top.innerHTML = shown.map((d, i) => {
+    const pct = base > 0 ? (d.kwh / base) * 100 : 0;
+    return `<div class="en-dev ${d.rest ? 'rest' : ''}">
+      <span class="en-dev-rank">${d.rest ? '·' : i + 1}</span>
+      <div class="en-dev-main">
+        <div class="en-dev-line"><b>${escapeHtml(d.name)}</b>${d.area ? `<small>${escapeHtml(d.area)}</small>` : ''}</div>
+        <div class="en-dev-bar"><i style="width:${Math.max(1.5, (d.kwh / maxDev) * 100).toFixed(1)}%"></i></div>
+      </div>
+      <div class="en-dev-val"><b>${kwhTxt(d.kwh)} kWh</b><small>${price != null ? `${eur(d.kwh * price)} · ` : ''}${pct.toLocaleString('pt-PT', { maximumFractionDigits: pct < 10 ? 1 : 0 })} %</small></div>
+    </div>`;
+  }).join('') + (rowsTop.length > LIMIT ? `<button type="button" class="en-more" data-more>${energyView.allDevs ? 'Mostrar menos' : `Ver todos (${rowsTop.length})`}</button>` : '');
+}
+
+function buildAlerts() {
+  demoAlerts();
+  $('#sheet-body').innerHTML = `<div class="alerts"></div>`;
+  sheetControls = { alertsKey: '' };
+  if (!rain) refreshRain();
+}
+
+function renderAlerts() {
+  const box = $('#sheet-body .alerts');
+  if (!box) return;
+  const list = alertList();
+  const s = rain?.settings;
+  const dnd = Object.entries(states).filter(([id, st]) => /^switch\..*nao_perturbe$/.test(id) && st.state === 'on')
+    .map(([id]) => nameOf(id).replace(/\s*n[ãa]o perturbe\s*/i, '').trim());
+  const key = JSON.stringify([list.map((a) => [a.id, states[a.id].state, a.start && states[a.start].state, a.flag && states[a.flag].state, a.flag && states[a.flag].lc]), s?.enabled, s?.announce, dnd]);
+  if (sheetControls.alertsKey === key) return;
+  sheetControls.alertsKey = key;
+  const since = (lc) => (lc ? new Date(lc * 1000).toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }) : '');
+  const rows = list.map((a) => {
+    const on = states[a.id].state === 'on';
+    const info = alertInfo(a);
+    const running = on && a.flag && states[a.flag].state === 'on';
+    return `<div class="extra-row alert-row ${on ? 'on' : ''}">
+      <span class="extra-icon">${icon(info.icon)}</span>
+      <span class="extra-text"><b>${escapeHtml(a.name)}</b><small>${running ? `<span class="run-text">${info.run} desde as ${since(states[a.flag].lc)}</span> · aviso quando acabar` : on ? info.text : 'Desligado: não avisa.'}</small></span>
+      <button class="switch ${on ? 'on' : ''}" type="button" role="switch" aria-checked="${on}" aria-label="${escapeHtml(a.name)}" data-alert="${a.id}"><i></i></button>
+    </div>`;
+  });
+  rows.push(`<div class="extra-row alert-row ${s?.enabled ? 'on' : ''}">
+      <span class="extra-icon">${icon('rain')}</span>
+      <span class="extra-text"><b>Chuva</b><small>${s ? (s.enabled ? `Fecha os estores${s.announce ? ', avisa pela Alexa' : ''} e acende o hall a vermelho. <button type="button" class="inline-link" id="alerts-rain-more">Mais opções</button>` : 'Desligado: não fecha os estores.') : 'A carregar…'}</small></span>
+      <button class="switch ${s?.enabled ? 'on' : ''}" type="button" role="switch" aria-checked="${!!s?.enabled}" aria-label="Chuva" id="alerts-rain" ${s ? '' : 'disabled'}><i></i></button>
+    </div>`);
+  box.innerHTML = `
+    ${rows.join('')}
+    ${dnd.length ? `<p class="note warn-text">${icon('bellOff')} Não perturbe ligado em ${escapeHtml(dnd.join(', '))}: a Alexa pode não falar (as luzes acendem na mesma).</p>` : ''}
+    <p class="note">Os avisos de fim acendem as luzes do hall durante 5 s, mesmo apagadas, e depois repõem como estavam.</p>`;
+  for (const b of box.querySelectorAll('[data-alert]')) b.addEventListener('click', async () => {
+    const a = list.find((x) => x.id === b.dataset.alert);
+    const on = states[a.id].state === 'on';
+    navigator.vibrate?.(8);
+    b.classList.toggle('on', !on);
+    try {
+      await ha.service('automation', on ? 'turn_off' : 'turn_on', [a.id, a.start].filter(Boolean));
+      if (on && a.flag && states[a.flag].state === 'on') await ha.service('input_boolean', 'turn_off', a.flag);
+      toast(`${a.name}: aviso ${on ? 'desligado' : 'ligado'}`);
+    } catch (e) { b.classList.toggle('on', on); toast('Não deu: ' + e.message); }
+  });
+  $('#alerts-rain', box)?.addEventListener('click', async () => {
+    navigator.vibrate?.(8);
+    try { rain = await apiJson('POST', '/rain-settings', { enabled: !s.enabled }); renderForecastLine(); renderAlerts(); } catch (e) { toast('Não deu: ' + e.message); }
+  });
+  $('#alerts-rain-more', box)?.addEventListener('click', () => { rainView.tab = 'rain'; openSheet('weather'); });
+}
+
 function renderWeather() {
   const w = weatherState();
   if (!w) return;
@@ -1066,6 +1557,7 @@ function renderScenes() {
     { key: 'color', icon: 'palette', label: 'Cor das luzes', run: () => openSheet({ room: ALL }) },
     { key: 'open', icon: 'sunrise', label: 'Abrir estores', run: () => sceneRun('cover', 'open_cover', scenes.covers) },
     { key: 'close', icon: 'sunset', label: 'Fechar estores', run: () => sceneRun('cover', 'close_cover', scenes.covers) },
+    { key: 'alerts', icon: 'bell', label: 'Alertas', run: () => openSheet('alerts') },
   ];
   const el = $('#scenes');
   el.innerHTML = '';
@@ -1097,9 +1589,11 @@ function openSheet(item) {
   extrasShown = -1;
   unlockAsk = false;
   timerDraft = { action: null, minutes: 30, at: '' };
-  sheet.classList.toggle('wide', item === 'weather');
+  sheet.classList.toggle('wide', item === 'weather' || item === 'energy');
   if (item === 'settings') buildSettings();
   else if (item === 'weather') buildWeather();
+  else if (item === 'alerts') buildAlerts();
+  else if (item === 'energy') buildEnergy();
   else if (item.room) buildRoom(item.room);
   else if (item.domain === 'light') buildLight(item);
   else if (item.domain === 'cover') buildCover(item);
@@ -1154,6 +1648,107 @@ function rangeControl(label, cls, min, max, format, onSend) {
 const SWATCHES = [[0, 80], [22, 90], [42, 85], [95, 60], [150, 65], [195, 75], [230, 70], [285, 60], [325, 65]];
 const hsCss = ([h, s]) => `hsl(${h} ${Math.min(100, s + 10)}% ${78 - s * 0.25}%)`;
 
+// Paletas prontas: índices nas SWATCHES (vermelho, laranja, amarelo, verde, verde-água, azul-céu, azul, roxo, rosa).
+const LOOP_PRESETS = [['rainbow', 'Arco-íris', null], ['sunset', 'Pôr do sol', [0, 1, 2, 8]], ['ocean', 'Oceano', [5, 6, 4]],
+  ['forest', 'Floresta', [3, 4, 2]], ['candy', 'Doce', [7, 8, 5]], ['fire', 'Fogo', [0, 1, 2]]];
+const sameColors = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
+
+// Transição suave: cores (paleta pronta ou escolhidas à mão, pela ordem dos toques) e velocidade.
+// Corre no servidor; luzes com a mesma velocidade e as mesmas cores ficam sempre na mesma cor.
+function loopControl(label, idsFn) {
+  const wrap = document.createElement('div');
+  wrap.className = 'control loop-control';
+  wrap.innerHTML = `<div class="control-label"><span>${label}</span><small class="loop-hint"></small></div>
+    <div class="chips loop-presets">${LOOP_PRESETS.map(([k, l]) => `<button type="button" class="pill" data-preset="${k}">${l}</button>`).join('')}</div>
+    <div class="swatches loop-swatches"></div>
+    <div class="seg loop-seg">${[['', 'Desligada'], ...LOOP_SPEEDS].map(([k, l]) => `<button type="button" data-speed="${k}">${l}</button>`).join('')}</div>`;
+  const seg = $('.loop-seg', wrap), presets = $('.loop-presets', wrap), grid = $('.loop-swatches', wrap), hint = $('.loop-hint', wrap);
+  grid.style.gridTemplateColumns = `repeat(${SWATCHES.length}, 1fr)`;
+  SWATCHES.forEach((hs, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'swatch';
+    b.dataset.i = i;
+    b.style.setProperty('--c', hsCss(hs));
+    b.setAttribute('aria-label', `Incluir a cor ${hs[0]}°`);
+    grid.appendChild(b);
+  });
+  let colors = null;        // null = arco-íris (círculo inteiro); senão lista de [h, s]
+  let speed = null;
+  let picking = null;       // cores escolhidas à mão enquanto ainda há menos de 2
+  const paint = () => {
+    const shown = picking || colors;
+    for (const b of seg.children) b.classList.toggle('sel', (b.dataset.speed || null) === speed);
+    for (const b of presets.children) {
+      const pr = LOOP_PRESETS.find((x) => x[0] === b.dataset.preset);
+      b.classList.toggle('sel', !picking && sameColors(pr[2] && pr[2].map((i) => SWATCHES[i]), colors));
+    }
+    for (const b of grid.children) {
+      const idx = (shown || []).findIndex((c) => sameColors(c, SWATCHES[+b.dataset.i]));
+      b.classList.toggle('picked', idx >= 0);
+      b.dataset.n = idx >= 0 ? idx + 1 : '';
+    }
+    hint.textContent = picking ? 'escolhe pelo menos 2 cores' : colors ? `${colors.length} cores, pela ordem` : 'todas as cores';
+  };
+  const send = async (newSpeed) => {
+    const ids = idsFn();
+    if (!ids.length) { toast('Nenhuma luz de cor disponível'); return; }
+    try {
+      if (newSpeed) {
+        const off = ids.filter((id) => !isOn(id));
+        if (off.length) await ha.service('light', 'turn_on', off);
+      }
+      await api('POST', '/loops', { entity_ids: ids, speed: newSpeed, colors: newSpeed ? colors : undefined });
+    } catch (err) { toast('Não deu: ' + err.message); }
+  };
+  // Mudar as cores com a transição a correr aplica logo; desligada, só escolhe para quando ligar.
+  const changed = () => { paint(); if (speed) send(speed); };
+  seg.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-speed]');
+    if (!b) return;
+    navigator.vibrate?.(6);
+    picking = null;
+    speed = b.dataset.speed || null;
+    paint();
+    send(speed);
+  });
+  presets.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-preset]');
+    if (!b) return;
+    navigator.vibrate?.(6);
+    const pr = LOOP_PRESETS.find((x) => x[0] === b.dataset.preset);
+    picking = null;
+    colors = pr[2] ? pr[2].map((i) => SWATCHES[i]) : null;
+    changed();
+  });
+  grid.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-i]');
+    if (!b) return;
+    navigator.vibrate?.(6);
+    const c = SWATCHES[+b.dataset.i];
+    const cur = [...(picking || colors || [])];
+    const at = cur.findIndex((x) => sameColors(x, c));
+    if (at >= 0) cur.splice(at, 1); else cur.push(c);
+    if (cur.length >= 2) { picking = null; colors = cur; changed(); } else { picking = cur; paint(); }
+  });
+  paint();
+  return {
+    wrap,
+    set(cfg) {
+      if (picking) return;
+      speed = cfg?.speed || null;
+      if (cfg) colors = cfg.colors || null;
+      paint();
+    },
+  };
+}
+
+// Escolher uma cor, tom ou efeito à mão para a transição suave dessas luzes.
+function stopLoops(ids) {
+  const on = ids.filter((id) => loopOf(id));
+  if (on.length) api('POST', '/loops', { entity_ids: on, speed: null }).catch(() => {});
+}
+
 let sheetControls = {};
 function buildLight(item) {
   const a = states[item.id].attributes;
@@ -1165,14 +1760,14 @@ function buildLight(item) {
   const modes = a.supported_color_modes || [];
   if (modes.includes('color_temp')) {
     const min = a.min_color_temp_kelvin || 2000, max = a.max_color_temp_kelvin || 6500;
-    const temp = rangeControl('Tom', 'temp', min, max, (v) => (v < 3300 ? 'Quente' : v < 4800 ? 'Neutro' : 'Frio') + ` · ${v} K`, (v) => ha.service('light', 'turn_on', item.id, { color_temp_kelvin: v }));
+    const temp = rangeControl('Tom', 'temp', min, max, (v) => (v < 3300 ? 'Quente' : v < 4800 ? 'Neutro' : 'Frio') + ` · ${v} K`, (v) => { stopLoops([item.id]); return ha.service('light', 'turn_on', item.id, { color_temp_kelvin: v }); });
     body.appendChild(temp.wrap);
     sheetControls.temp = temp;
   }
   if (modes.some((m) => ['hs', 'rgb', 'rgbw', 'rgbww', 'xy'].includes(m))) {
     const wrap = document.createElement('div');
     wrap.className = 'control';
-    wrap.innerHTML = `<div class="control-label"><span>Cor</span>${(a.supported_color_modes || []).includes('rgbw') ? '<small title="A integração não informa a cor real da lâmpada">não confirmada</small>' : ''}</div><div class="swatches"></div>`;
+    wrap.innerHTML = `<div class="control-label"><span>Cor</span></div><div class="swatches"></div>`;
     const grid = $('.swatches', wrap);
     grid.style.gridTemplateColumns = `repeat(${SWATCHES.length}, 1fr)`;
     for (const hs of SWATCHES) {
@@ -1181,10 +1776,13 @@ function buildLight(item) {
       b.className = 'swatch';
       b.style.setProperty('--c', hsCss(hs));
       b.setAttribute('aria-label', `Cor ${hs[0]}°`);
-      b.addEventListener('click', () => { navigator.vibrate?.(6); ha.service('light', 'turn_on', item.id, { hs_color: hs }); });
+      b.addEventListener('click', () => { navigator.vibrate?.(6); stopLoops([item.id]); ha.service('light', 'turn_on', item.id, { hs_color: hs }); });
       grid.appendChild(b);
     }
     body.appendChild(wrap);
+    const loop = loopControl('Transição suave', () => (isLocked(item.id) ? [] : [item.id]));
+    body.appendChild(loop.wrap);
+    sheetControls.loop = loop;
   }
   const effects = (a.effect_list || []).filter((e) => e.toLowerCase() !== 'off');
   if (effects.length) {
@@ -1198,7 +1796,7 @@ function buildLight(item) {
       b.className = 'pill';
       b.dataset.effect = name;
       b.textContent = name === 'Off' ? 'Nenhum' : name;
-      b.addEventListener('click', () => ha.service('light', 'turn_on', item.id, { effect: name }));
+      b.addEventListener('click', () => { stopLoops([item.id]); ha.service('light', 'turn_on', item.id, { effect: name }); });
       box.appendChild(b);
     }
     body.appendChild(wrap);
@@ -1453,6 +2051,23 @@ function updateSheet() {
     power.hidden = true;
     return;
   }
+  if (item === 'energy') {
+    $('#sheet-title').textContent = 'Consumo';
+    $('#sheet-sub').textContent = energyToday ? `Hoje ≈${kwhTxt(energyToday.kwh)} kWh${energyToday.cost != null ? ` · ${eur(energyToday.cost)}` : ''}` : 'Histórico por dia';
+    icEl.innerHTML = icon('chart'); icEl.classList.add('on'); icEl.style.setProperty('--glow', '120, 214, 160');
+    power.hidden = true;
+    return;
+  }
+  if (item === 'alerts') {
+    const list = alertList();
+    const n = list.filter((a) => states[a.id].state === 'on').length + (rain?.settings?.enabled ? 1 : 0);
+    $('#sheet-title').textContent = 'Alertas';
+    $('#sheet-sub').textContent = `${n} de ${list.length + 1} ligados`;
+    icEl.innerHTML = icon('bell'); icEl.classList.toggle('on', n > 0); icEl.style.setProperty('--glow', '255, 178, 74');
+    power.hidden = true;
+    renderAlerts();
+    return;
+  }
   if (item === 'weather') {
     const w = weatherState();
     $('#sheet-title').textContent = 'Tempo';
@@ -1476,6 +2091,7 @@ function updateSheet() {
   if (item.domain === 'light') {
     sheetControls.bright?.set(on ? brightnessPct(s) : 1);
     if (sheetControls.temp && s.attributes.color_temp_kelvin) sheetControls.temp.set(s.attributes.color_temp_kelvin);
+    sheetControls.loop?.set(on ? extras.loops[item.id] || null : null);
     if (sheetControls.effects) {
       const cur = (s.attributes.effect || 'off').toLowerCase();
       for (const b of sheetControls.effects.children) b.classList.toggle('sel', b.dataset.effect.toLowerCase() === cur);
@@ -1592,6 +2208,90 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pageshow', (e) => { if (e.persisted) healthCheck(); });
 window.addEventListener('online', healthCheck);
 setInterval(() => { if (document.visibilityState === 'visible') healthCheck(); }, 20_000);
+
+// ---------- ecrã: tela cheia e tamanho ----------
+// Botão no topo abre um menu com a tela cheia e o tamanho da interface. Ambos ficam guardados
+// neste aparelho (localStorage), não no servidor: cada ecrã tem o seu tamanho.
+// Tela cheia: no Android o Chrome só instala a app (sem barras) em HTTPS; em HTTP fica a
+// Fullscreen API. Ligada pelo menu, volta no primeiro toque de cada visita (o navegador exige um
+// toque e sair da app desliga-a). Tamanho: CSS zoom na página inteira, de 80 % a 200 %.
+const FS_KEY = 'casa.fullscreen';
+const ZOOM_KEY = 'casa.zoom';
+const ZOOM_MIN = 80, ZOOM_MAX = 200, ZOOM_STEP = 10;
+const viewBtn = $('#fullscreen');
+const viewMenu = $('#view-menu');
+const vmFs = $('#vm-fs');
+const fsSupported = !!document.documentElement.requestFullscreen
+  && !matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches;
+
+function fsActive() { return !!document.fullscreenElement; }
+
+async function fsEnter() {
+  try { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); return true; }
+  catch { return false; }
+}
+
+function zoomGet() {
+  const z = parseInt(localStorage.getItem(ZOOM_KEY), 10);
+  return Number.isFinite(z) ? Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z)) : 100;
+}
+
+function zoomSet(z) {
+  z = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(z / ZOOM_STEP) * ZOOM_STEP));
+  if (z === 100) localStorage.removeItem(ZOOM_KEY); else localStorage.setItem(ZOOM_KEY, String(z));
+  // O zoom vai no conteúdo (.app e o interior das folhas), não na página: assim as alturas em vh
+  // das folhas continuam a medir o ecrã real.
+  document.documentElement.style.setProperty('--zoom', String(z / 100));
+  viewPaint();
+}
+
+function viewPaint() {
+  const on = fsActive();
+  viewBtn.innerHTML = icon('display');
+  viewBtn.classList.toggle('on', on);
+  vmFs.hidden = !fsSupported;
+  vmFs.classList.toggle('on', on);
+  vmFs.setAttribute('aria-checked', String(on));
+  vmFs.innerHTML = `${icon(on ? 'shrink' : 'expand')}<span>Tela cheia</span><span class="vm-state">${on ? 'Ligada' : 'Desligada'}</span>`;
+  const z = zoomGet();
+  $('#vm-val').textContent = `${z} %`;
+  $('#vm-minus').disabled = z <= ZOOM_MIN;
+  $('#vm-plus').disabled = z >= ZOOM_MAX;
+}
+
+function viewMenuOpen(open) {
+  viewMenu.hidden = !open;
+  viewBtn.setAttribute('aria-expanded', String(open));
+}
+
+zoomSet(zoomGet());
+viewBtn.addEventListener('click', (e) => { e.stopPropagation(); viewMenuOpen(viewMenu.hidden); });
+viewMenu.addEventListener('click', (e) => e.stopPropagation());
+document.addEventListener('click', () => { if (!viewMenu.hidden) viewMenuOpen(false); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !viewMenu.hidden) viewMenuOpen(false); });
+$('#vm-minus').addEventListener('click', () => zoomSet(zoomGet() - ZOOM_STEP));
+$('#vm-plus').addEventListener('click', () => zoomSet(zoomGet() + ZOOM_STEP));
+$('#vm-val').addEventListener('click', () => zoomSet(100));
+document.addEventListener('fullscreenchange', viewPaint);
+vmFs.addEventListener('click', async () => {
+  if (fsActive()) {
+    localStorage.setItem(FS_KEY, '0');
+    await document.exitFullscreen().catch(() => {});
+  } else if (await fsEnter()) {
+    localStorage.setItem(FS_KEY, '1');
+  } else {
+    toast('Este navegador não deixou abrir em tela cheia');
+  }
+});
+if (fsSupported) {
+  // Reentra no primeiro toque se a preferência estiver ligada (pointerup e click contam como gesto).
+  const resume = (e) => {
+    if (viewBtn.contains(e.target) || viewMenu.contains(e.target)) return; // o menu trata dos seus toques
+    if (localStorage.getItem(FS_KEY) === '1' && !fsActive() && document.visibilityState === 'visible') fsEnter();
+  };
+  document.addEventListener('pointerup', resume, true);
+  document.addEventListener('click', resume, true);
+}
 
 $('#login-mark').innerHTML = icon('home');
 $('#login-btn').addEventListener('click', goToLogin);

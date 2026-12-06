@@ -25,11 +25,11 @@ LEVELS = {"moderate": 2.5, "heavy": 7.6}
 DRY = 0.3                  # abaixo disto conta como "parou"
 MIN_CLOSED = 30 * 60       # fica fechado pelo menos 30 min antes de pensar em reabrir
 ANNOUNCE_CLOSE = "Fechando janelas devido a mau tempo"
-# Alerta visual ao fechar: script.piscar_luzes_aviso do HA (só pisca as que estiverem acesas).
+# Alerta visual ao fechar: script.piscar_luzes_aviso do HA (acende as luzes, mesmo apagadas, e repõe o estado).
 FLASH_SCRIPT = "script.piscar_luzes_aviso"
 FLASH_LIGHTS = ["light.hall_luz_do_corredor", "light.hall_luz_da_entrada"]
 FLASH_COLOR = [255, 0, 0]
-FLASH_SECONDS = 2
+FLASH_SECONDS = 5
 ANNOUNCE_OPEN = "A chuva passou. Reabrindo as janelas"
 
 # reopen: "sun" = reabre se a chuva passar com o sol acima do horizonte;
@@ -92,7 +92,10 @@ class Rain:
         lat, lon = round(cfg["latitude"], 2), round(cfg["longitude"], 2)
         params = {
             "latitude": lat, "longitude": lon,
-            "hourly": "precipitation,precipitation_probability,weather_code",
+            "hourly": "precipitation,precipitation_probability,weather_code,temperature_2m,apparent_temperature,"
+                      "wind_speed_10m,wind_gusts_10m,relative_humidity_2m,cloud_cover,is_day",
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,"
+                     "precipitation_probability_max,wind_speed_10m_max,sunrise,sunset",
             "minutely_15": "precipitation",
             "timezone": cfg.get("time_zone") or "auto",
             "past_days": 1, "forecast_days": 7,
@@ -100,12 +103,22 @@ class Rain:
         async with self.app["api"].get(OPEN_METEO, params=params, headers={"User-Agent": "casa-painel"}) as r:
             r.raise_for_status()
             raw = await r.json()
-        h, m = raw["hourly"], raw["minutely_15"]
+        h, m, d = raw["hourly"], raw["minutely_15"], raw.get("daily") or {}
+        col = lambda src, k, n: src.get(k) or [None] * n
+        nh, nd = len(h["time"]), len(d.get("time") or [])
+        extra = list(zip(*(col(h, k, nh) for k in ("temperature_2m", "apparent_temperature", "wind_speed_10m",
+                                                   "wind_gusts_10m", "relative_humidity_2m", "cloud_cover", "is_day"))))
         self.data = {
             "tz": raw.get("timezone"),
             "utc_offset": raw.get("utc_offset_seconds", 0),
-            "hourly": [{"t": t, "mm": p or 0.0, "prob": pr, "code": c}
-                       for t, p, pr, c in zip(h["time"], h["precipitation"], h["precipitation_probability"], h["weather_code"])],
+            "hourly": [{"t": t, "mm": p or 0.0, "prob": pr, "code": c,
+                        "temp": x[0], "feels": x[1], "wind": x[2], "gust": x[3], "hum": x[4], "cloud": x[5], "day": x[6]}
+                       for t, p, pr, c, x in zip(h["time"], h["precipitation"], h["precipitation_probability"], h["weather_code"], extra)],
+            "daily": [{"d": t, "code": c, "max": hi, "min": lo, "mm": mm, "prob": pr, "wind": w,
+                       "sunrise": sr, "sunset": ss}
+                      for t, c, hi, lo, mm, pr, w, sr, ss in zip(*(col(d, k, nd) for k in (
+                          "time", "weather_code", "temperature_2m_max", "temperature_2m_min", "precipitation_sum",
+                          "precipitation_probability_max", "wind_speed_10m_max", "sunrise", "sunset")))],
             "q15": [{"t": t, "mm": p or 0.0} for t, p in zip(m["time"], m["precipitation"])],
         }
         self.fetched = time.time()
@@ -162,7 +175,7 @@ class Rain:
             log.warning("Aviso pela Alexa falhou: %s", exc)
 
     async def _flash(self, locks):
-        """Pisca a vermelho as luzes do hall acesas (script do HA, repõe o estado depois)."""
+        """Acende a vermelho as luzes do hall (script do HA, repõe o estado depois)."""
         luzes = [e for e in FLASH_LIGHTS if e not in locks]
         if not luzes:
             return

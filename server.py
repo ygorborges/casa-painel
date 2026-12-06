@@ -158,12 +158,13 @@ def load_state() -> dict:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         return {"locks": list(data.get("locks", [])), "timers": list(data.get("timers", [])),
                 "as_lights": list(data.get("as_lights", [])), "critical": list(data.get("critical", [])),
-                "rain": dict(data.get("rain", {})), "rain_event": dict(data.get("rain_event", {}))}
+                "rain": dict(data.get("rain", {})), "rain_event": dict(data.get("rain_event", {})),
+                "loops": dict(data.get("loops", {}))}
     except FileNotFoundError:
-        return {"locks": [], "timers": [], "as_lights": [], "critical": [], "rain": {}, "rain_event": {}}
+        return {"locks": [], "timers": [], "as_lights": [], "critical": [], "rain": {}, "rain_event": {}, "loops": {}}
     except Exception as exc:
         log.error("estado.json ilegível (%s); a começar vazio", exc)
-        return {"locks": [], "timers": [], "as_lights": [], "critical": [], "rain": {}, "rain_event": {}}
+        return {"locks": [], "timers": [], "as_lights": [], "critical": [], "rain": {}, "rain_event": {}, "loops": {}}
 
 
 UNLOCK_WORD = "desbloquear"  # equipamento crítico só se desbloqueia com esta palavra
@@ -200,7 +201,7 @@ async def require_auth(request: web.Request) -> None:
 def public_state(app: web.Application) -> dict:
     st = app["state"]
     return {"locks": st["locks"], "timers": sorted(st["timers"], key=lambda t: t["due"]),
-            "as_lights": st["as_lights"], "critical": st["critical"], "now": time.time()}
+            "as_lights": st["as_lights"], "critical": st["critical"], "loops": st.get("loops", {}), "now": time.time()}
 
 
 async def api_get(request: web.Request) -> web.Response:
@@ -356,6 +357,10 @@ async def on_startup(app: web.Application) -> None:
     app["rain"] = Rain(app, HA_URL, ha_token, save_state)
     app["rain_task"] = asyncio.create_task(app["rain"].run())
 
+    from lights import LightsHelper
+    app["lights"] = LightsHelper(app, HA_URL, ha_token, save_state)
+    app["lights_task"] = asyncio.create_task(app["lights"].run())
+
 
 async def api_rain(request: web.Request) -> web.Response:
     await require_auth(request)
@@ -390,10 +395,34 @@ async def api_rain_settings(request: web.Request) -> web.Response:
     return web.json_response(request.app["rain"].public())
 
 
+async def api_loops(request: web.Request) -> web.Response:
+    """Liga/desliga a transição suave. Corpo: {entity_ids, speed: 'slow'|'medium'|'fast'|null, colors?: [[h, s], ...]}."""
+    await require_auth(request)
+    body = await request.json()
+    ids = [e for e in body.get("entity_ids", []) if isinstance(e, str) and e.startswith("light.")]
+    speed = body.get("speed")
+    if not ids or speed not in (None, "slow", "medium", "fast"):
+        raise web.HTTPBadRequest(text="entity_ids (light.*) e speed slow|medium|fast|null")
+    colors = body.get("colors")
+    if colors is not None:
+        try:
+            colors = [[float(h) % 360, max(0.0, min(100.0, float(sat)))] for h, sat in colors]
+        except (TypeError, ValueError):
+            raise web.HTTPBadRequest(text="colors: lista de [matiz, saturação]")
+        if not 2 <= len(colors) <= 12:
+            raise web.HTTPBadRequest(text="colors: entre 2 e 12 cores")
+    if speed:
+        locked = set(request.app["state"]["locks"])
+        ids = [e for e in ids if e not in locked]
+    request.app["lights"].set_loop(ids, speed, colors)
+    return web.json_response(public_state(request.app))
+
+
 async def on_cleanup(app: web.Application) -> None:
     app["timer_task"].cancel()
     app["tapo_task"].cancel()
     app["rain_task"].cancel()
+    app["lights_task"].cancel()
     await app["api"].close()
     await app["session"].close()
 
@@ -419,6 +448,7 @@ def make_app() -> web.Application:
     app.router.add_get("/_casa/api/rain", api_rain)
     app.router.add_post("/_casa/api/rain-settings", api_rain_settings)
     app.router.add_post("/_casa/api/timers", api_timer_add)
+    app.router.add_post("/_casa/api/loops", api_loops)
     app.router.add_delete("/_casa/api/timers/{tid}", api_timer_delete)
     app.router.add_static("/_casa/", STATIC, append_version=False)
     app.router.add_route("*", "/{tail:.*}", proxy)
