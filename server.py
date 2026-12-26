@@ -337,6 +337,30 @@ async def timer_loop(app: web.Application) -> None:
         await asyncio.sleep(1)
 
 
+async def health_loop(app: web.Application) -> None:
+    """Sai do processo se passar 10 min sem conseguir falar com o HA.
+
+    Em 2026-12-11 o Wi-Fi caiu 2 s e o processo nunca mais conseguiu ligar-se a
+    nada (nem ao HA nem à internet), embora o resto da máquina tenha recuperado.
+    A tarefa agendada 'Casa Painel' volta a arrancá-lo em até 15 min.
+    """
+    last_ok = time.time()
+    while True:
+        await asyncio.sleep(60)
+        try:
+            async with app["api"].get(HA_URL + "/api/", headers={"Authorization": f"Bearer {ha_token()}"},
+                                      timeout=ClientTimeout(total=10)) as r:
+                if r.status < 500:
+                    last_ok = time.time()
+        except Exception:
+            pass
+        if time.time() - last_ok > 600:
+            log.error("Sem resposta do HA há %.0f min: a terminar para a tarefa agendada reiniciar o painel",
+                      (time.time() - last_ok) / 60)
+            logging.shutdown()
+            os._exit(1)
+
+
 async def on_startup(app: web.Application) -> None:
     # Sem descompressão: o corpo passa tal como o HA o mandou (com o Content-Encoding dele).
     app["session"] = ClientSession(
@@ -346,9 +370,11 @@ async def on_startup(app: web.Application) -> None:
     )
     app["api"] = ClientSession(timeout=ClientTimeout(total=20))
     app["state"] = load_state()
+    log.info("Painel a arrancar; HA em %s", HA_URL)
     if not ha_token():
         log.warning("HA_TOKEN não encontrado: os temporizadores não vão conseguir executar")
     app["timer_task"] = asyncio.create_task(timer_loop(app))
+    app["health_task"] = asyncio.create_task(health_loop(app))
     # Corrige sozinho o IP das Tapo quando o router os baralha (ex.: depois de uma falta de luz).
     from tapo_ip import TapoIpKeeper
     app["tapo_task"] = asyncio.create_task(TapoIpKeeper(app["api"], HA_URL, ha_token).run())
@@ -370,6 +396,40 @@ async def api_rain(request: web.Request) -> web.Response:
     except Exception as exc:
         rain.error = str(exc)
     return web.json_response(rain.public())
+
+
+async def api_music_search(request: web.Request) -> web.Response:
+    """Procura músicas no catálogo do Deezer. ?q=texto"""
+    await require_auth(request)
+    query = request.query.get("q", "").strip()[:120]
+    if len(query) < 2:
+        return web.json_response({"results": []})
+    import music
+    try:
+        return web.json_response({"results": await music.search(request.app["api"], query)})
+    except Exception as exc:
+        log.warning("Busca de música falhou: %s", exc)
+        raise web.HTTPBadGateway(text="A busca de músicas não respondeu")
+
+
+async def api_music_refusal(request: web.Request) -> web.Response:
+    """A Amazon recusou algum comando da Alexa desde ?since=<epoch>? (lido no registo do HA)."""
+    await require_auth(request)
+    try:
+        since = float(request.query.get("since", "0"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="since inválido")
+    import music
+    try:
+        async with request.app["api"].get(HA_URL + "/api/hassio/core/logs", params={"lines": "1500"},
+                                          headers={"Authorization": f"Bearer {ha_token() or ''}"},
+                                          timeout=ClientTimeout(total=10)) as r:
+            r.raise_for_status()
+            text = await r.text(errors="replace")
+    except Exception as exc:
+        log.warning("Não consegui ler o registo do HA: %s", exc)
+        return web.json_response({"refusal": None, "unknown": True})
+    return web.json_response({"refusal": music.amazon_refusal(text, since)})
 
 
 async def api_energy(request: web.Request) -> web.Response:
@@ -461,6 +521,8 @@ def make_app() -> web.Application:
     app.router.add_post("/_casa/api/critical", api_critical)
     app.router.add_get("/_casa/api/rain", api_rain)
     app.router.add_get("/_casa/api/energy", api_energy)
+    app.router.add_get("/_casa/api/music/search", api_music_search)
+    app.router.add_get("/_casa/api/music/refusal", api_music_refusal)
     app.router.add_post("/_casa/api/rain-settings", api_rain_settings)
     app.router.add_post("/_casa/api/timers", api_timer_add)
     app.router.add_post("/_casa/api/loops", api_loops)

@@ -155,13 +155,19 @@ class DemoConnection extends Connection {
   subscribe(msg, cb) { this.cb = cb; return this.send(msg); }
   emit(ev) { this.cb?.(ev); }
   simulate({ domain, service, service_data: data, target }) {
+    if (!target) return;
     const ids = [].concat(target.entity_id);
     const c = {};
     for (const id of ids) {
       const s = states[id];
       if (!s) continue;
       const p = { a: {} };
-      if (domain === 'cover') {
+      if (domain === 'media_player') {
+        if (service === 'media_pause') { p.s = 'paused'; p.lc = Date.now() / 1000; }
+        else if (service === 'media_play') p.s = 'playing';
+        else if (service === 'media_next_track') p.a = { media_title: 'Noite Longa', media_artist: 'Artista Três', media_position: 0, media_position_updated_at: new Date().toISOString() };
+        else if (service === 'volume_set') p.a.volume_level = data.volume_level;
+      } else if (domain === 'cover') {
         const pos = service === 'open_cover' ? 100 : service === 'close_cover' ? 0 : service === 'set_cover_position' ? data.position : s.attributes.current_position;
         p.a.current_position = pos;
         p.s = pos > 0 ? 'open' : 'closed';
@@ -388,11 +394,13 @@ const brightnessPct = (s) => Math.max(1, Math.round(((s.attributes.brightness ??
 
 // As luzes não medem consumo: estimativa pela potência nominal (lâmpadas E27 9 W, fita LED 14 W)
 // e pelo brilho. LED não é linear; 10 % fixo + 90 % proporcional ao brilho é uma aproximação razoável.
-const LIGHT_RATED_W = { bulb: 9, strip: 14 };
+const LIGHT_RATED_W = { bulb: 9, strip: 14, lamp: 24 };
 function lightWatts(id) {
   const s = states[id];
   if (s?.state !== 'on') return 0;
-  const rated = LIGHT_RATED_W[iconFor('light', nameOf(id))] ?? 9;
+  // Luminárias de pé Govee (Floor Lamp Basic, H6076): 24 W nominais.
+  const kind = /lumin[aá]ria/i.test(nameOf(id)) ? 'lamp' : iconFor('light', nameOf(id));
+  const rated = LIGHT_RATED_W[kind] ?? 9;
   return rated * (0.1 + 0.9 * brightnessPct(s) / 100);
 }
 const fmtEst = (w) => '≈' + (w < 10 ? w.toLocaleString('pt-PT', { maximumFractionDigits: 1 }) : Math.round(w)) + ' W';
@@ -467,6 +475,7 @@ function render() {
     $('.room-power', sec)?.setAttribute('aria-label', lit ? `Apagar as luzes de ${room.name}` : `Acender as luzes de ${room.name}`);
   }
   renderSummary(rooms);
+  renderMedia();
   renderWeather();
   if (sheetItem) updateSheet();
 }
@@ -610,6 +619,7 @@ function updateRoomSheet(areaId) {
 }
 
 function build(rooms) {
+  renderScenes();   // o atalho Música depende de haver um Echo
   roomsEl.innerHTML = '';
   if (!rooms.length) { roomsEl.innerHTML = '<p class="empty">Nenhum aparelho encontrado no Home Assistant.</p>'; return; }
   for (const room of rooms) {
@@ -731,6 +741,7 @@ function renderSummary(rooms) {
     chips.push(`<button type="button" class="chip chip-btn pow" data-energy title="Aparelhos medidos e luzes estimadas, desde a meia-noite. Toca para ver o histórico."><i></i><b>≈${kwh} kWh</b> hoje${cost}<em class="chev">${icon('chart')}</em></button>`);
   }
   if (total >= 1) chips.push(`<span class="chip pow" title="${lightsW ? `Inclui ${fmtEst(lightsW)} estimados das luzes` : ''}"><i></i><b>${lightsW ? '≈' : ''}${fmtWatts(total)}</b> agora</span>`);
+  chips.push(...mediaChips());
   const html = chips.join('');
   const box = $('#summary');
   if (box.innerHTML !== html) box.innerHTML = html;
@@ -1217,9 +1228,13 @@ function alertList() {
 }
 function alertInfo(a) {
   const n = a.name.toLowerCase();
-  if (/lavar|lavagem/.test(n)) return { icon: 'washer', text: 'Alexa e luzes do hall a azul quando a lavagem acaba.', run: 'A lavar' };
-  if (/p[ãa]o|panific/.test(n)) return { icon: 'bread', text: 'Alexa e luzes do hall a marrom quando o pão fica pronto.', run: 'A fazer pão' };
-  return { icon: 'bell', text: 'Alexa e luzes do hall quando acaba.', run: 'A funcionar' };
+  // A cor tem de bater com a das automações do HA (script.piscar_luzes_aviso).
+  if (/lou[çc]a|loi[çc]a/.test(n)) return { icon: 'dishwasher', color: 'rgb(0,200,160)', text: 'Alexa e luzes do hall a verde-água quando a loiça fica pronta.', run: 'A lavar loiça' };
+  if (/lavar|lavagem/.test(n)) return { icon: 'washer', color: 'rgb(0,140,255)', text: 'Alexa e luzes do hall a azul quando a lavagem acaba.', run: 'A lavar' };
+  if (/p[ãa]o|panific/.test(n)) return { icon: 'bread', color: 'rgb(139,69,19)', text: 'Alexa e luzes do hall a marrom quando o pão fica pronto.', run: 'A fazer pão' };
+  // O marcador do boiler só liga ao fim de 60 min seguidos a aquecer (lag, em segundos).
+  if (/boiler|termoacumulador/.test(n)) return { icon: 'drop', color: 'rgb(170,0,255)', text: 'Alexa e luzes do hall a violeta quando a água volta a ficar quente depois de muito uso.', run: 'A aquecer a água', lag: 3600 };
+  return { icon: 'bell', color: null, text: 'Alexa e luzes do hall quando acaba.', run: 'A funcionar' };
 }
 function demoAlerts() {
   if (!DEMO || alertList().length) return;
@@ -1230,6 +1245,249 @@ function demoAlerts() {
   states['automation.panificadora_terminou'] = { state: 'off', attributes: { friendly_name: 'Panificadora terminou' } };
   states['automation.panificadora_comecou'] = { state: 'off', attributes: { friendly_name: 'Panificadora começou' } };
   states['input_boolean.panificadora_a_funcionar'] = { state: 'off', attributes: {} };
+  states['automation.lava_loucas_terminou'] = { state: 'on', attributes: { friendly_name: 'Lava-louças terminou' } };
+  states['automation.lava_loucas_comecou'] = { state: 'on', attributes: { friendly_name: 'Lava-louças começou' } };
+  states['input_boolean.lava_loucas_a_funcionar'] = { state: 'off', attributes: {} };
+  states['automation.boiler_terminou'] = { state: 'on', attributes: { friendly_name: 'Boiler terminou' } };
+  states['automation.boiler_comecou'] = { state: 'on', attributes: { friendly_name: 'Boiler começou' } };
+  states['input_boolean.boiler_a_funcionar'] = { state: 'on', attributes: {}, lc: t - 1800 };
+}
+
+/* ---------- música na Alexa (cartão "a tocar" e folha de busca) ---------- */
+
+const MEDIA_FEAT = { PAUSE: 1, VOLUME: 4, PREV: 16, NEXT: 32 };
+const PAUSED_MS = 10 * 60_000;   // em pausa, o cartão fica mais 10 min (para poder retomar)
+const haNow = () => Date.now() + extras.offset;
+const mediaPlayers = () => (registry?.entities || [])
+  .filter((e) => e.platform === 'alexa_devices' && e.entity_id.startsWith('media_player.') && !e.disabled_by && states[e.entity_id]);
+const mediaCan = (id, f) => ((states[id]?.attributes.supported_features || 0) & f) > 0;
+
+function mediaActive(id) {
+  const s = states[id];
+  if (!s?.attributes.media_title) return false;
+  return s.state === 'playing' || (s.state === 'paused' && haNow() - (s.lc || 0) * 1000 < PAUSED_MS);
+}
+
+// O HA só manda a posição de vez em quando: entre avisos, conta-se o tempo aqui.
+function mediaPos(id) {
+  const { state, attributes: a } = states[id];
+  if (typeof a.media_position !== 'number' || !a.media_duration) return null;
+  const extra = state === 'playing' ? (haNow() - Date.parse(a.media_position_updated_at)) / 1000 : 0;
+  return Math.max(0, Math.min(a.media_duration, a.media_position + (extra || 0)));
+}
+const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+// Cartões escondidos com o X, neste aparelho: { id: última vez que se viu a tocar }. Vale até essa
+// música acabar (as faixas seguintes continuam escondidas); a próxima vez o cartão volta sozinho.
+const MEDIA_HIDE_KEY = 'casa.mediaHidden';
+const mediaHidden = (() => {
+  try { return new Map(Object.entries(JSON.parse(localStorage.getItem(MEDIA_HIDE_KEY)) || {}).filter(([, t]) => Date.now() - t < 30 * 60_000)); } catch { return new Map(); }
+})();
+const saveMediaHidden = () => { try { localStorage.setItem(MEDIA_HIDE_KEY, JSON.stringify(Object.fromEntries(mediaHidden))); } catch {} };
+const mediaBetween = (id) => states[id].state === 'idle' && haNow() - (states[id].lc || 0) * 1000 < 6000;
+function hideMedia(id, hide) {
+  if (hide) mediaHidden.set(id, Date.now()); else mediaHidden.delete(id);
+  saveMediaHidden();
+  render();
+}
+function pruneMediaHidden() {
+  for (const { entity_id: id } of mediaPlayers()) {
+    if (!mediaHidden.has(id)) continue;
+    if (mediaActive(id) || mediaBetween(id)) {
+      if (Date.now() - mediaHidden.get(id) > 60_000) { mediaHidden.set(id, Date.now()); saveMediaHidden(); }
+    } else { mediaHidden.delete(id); saveMediaHidden(); scheduleRender(); }
+  }
+}
+// Pastilha discreta no resumo do topo, só enquanto há música com o cartão escondido.
+const mediaChips = () => mediaPlayers().map((e) => e.entity_id).filter((id) => mediaHidden.has(id) && mediaActive(id))
+  .map((id) => `<button type="button" class="chip chip-btn chip-media" data-media-show="${id}" title="Mostrar o cartão da música" aria-label="Mostrar o cartão da música: ${escapeHtml(states[id].attributes.media_title)}">${icon('music')}<span>${escapeHtml(states[id].attributes.media_title)}</span></button>`);
+
+let mediaKey = '';
+function renderMedia() {
+  const box = $('#media');
+  pruneMediaHidden();
+  const shown = mediaPlayers().map((e) => e.entity_id).filter((id) => !mediaHidden.has(id));
+  const list = shown.filter(mediaActive);
+  // Entre duas músicas a Alexa fica "parada" uns segundos: não esconder o cartão por isso.
+  if (!list.length && !box.hidden && shown.some(mediaBetween)) return;
+  const key = JSON.stringify(list.map((id) => {
+    const { state, attributes: a } = states[id];
+    return [id, state, a.media_title, a.media_artist, a.media_album_name, a.entity_picture, a.supported_features, a.media_duration];
+  }));
+  if (key !== mediaKey) {
+    mediaKey = key;
+    box.hidden = !list.length;
+    box.innerHTML = list.map((id) => {
+      const { state, attributes: a } = states[id];
+      const playing = state === 'playing';
+      const art = a.entity_picture ? escapeHtml(a.entity_picture) : '';
+      const btn = (act, ic, label, cls = '') => `<button type="button" class="media-btn ${cls}" data-act="${act}" aria-label="${label}">${icon(ic)}</button>`;
+      return `<article class="media-card ${playing ? 'playing' : ''}" data-id="${id}">
+        ${art ? `<img class="media-bg" src="${art}" alt="">` : ''}
+        <button type="button" class="media-main" data-act="open" aria-label="Abrir música">
+          <span class="media-art">${icon('music')}${art ? `<img src="${art}" alt="">` : ''}</span>
+          <span class="media-text"><small>${escapeHtml(nameOf(id))}${playing ? '' : ' · em pausa'}</small><b>${escapeHtml(a.media_title)}</b><span>${escapeHtml([a.media_artist, a.media_album_name].filter(Boolean).join(' · '))}</span></span>
+        </button>
+        <button type="button" class="media-x" data-act="hide" aria-label="Esconder o cartão" title="Esconder (a música continua)">${icon('close')}</button>
+        <div class="media-ctl">
+          ${mediaCan(id, MEDIA_FEAT.PREV) ? btn('prev', 'prev', 'Anterior') : ''}
+          ${mediaCan(id, MEDIA_FEAT.PAUSE) ? btn(playing ? 'pause' : 'play', playing ? 'pause' : 'play', playing ? 'Pausar' : 'Retomar', 'main') : ''}
+          ${mediaCan(id, MEDIA_FEAT.NEXT) ? btn('next', 'next', 'Saltar música') : ''}
+        </div>
+        ${mediaPos(id) != null ? '<div class="media-prog"><small class="t0"></small><span class="bar"><i></i></span><small class="t1"></small></div>' : ''}
+      </article>`;
+    }).join('');
+    for (const img of box.querySelectorAll('img')) img.addEventListener('error', () => img.remove());
+  }
+  tickMedia();
+}
+
+function tickMedia() {
+  for (const card of document.querySelectorAll('#media .media-card')) {
+    const id = card.dataset.id, prog = $('.media-prog', card);
+    if (!prog || !states[id]) continue;
+    const pos = mediaPos(id), dur = states[id].attributes.media_duration;
+    if (pos == null) continue;
+    $('i', prog).style.width = (pos / dur) * 100 + '%';
+    $('.t0', prog).textContent = mmss(pos);
+    $('.t1', prog).textContent = mmss(dur);
+  }
+}
+setInterval(() => {
+  if (document.visibilityState !== 'visible' || !registry || ($('#media').hidden && !mediaHidden.size)) return;
+  renderMedia();   // também esconde o cartão quando a pausa passa do prazo
+}, 1000);
+
+$('#summary').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-media-show]');
+  if (b) hideMedia(b.dataset.mediaShow, false);
+});
+
+const MEDIA_SERVICE = { play: 'media_play', pause: 'media_pause', next: 'media_next_track', prev: 'media_previous_track' };
+$('#media').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  const id = b.closest('.media-card').dataset.id;
+  if (b.dataset.act === 'hide') { hideMedia(id, true); return; }
+  if (b.dataset.act === 'open') { musicTarget = id; openSheet('music'); return; }
+  navigator.vibrate?.(8);
+  b.disabled = true;
+  try { await ha.service('media_player', MEDIA_SERVICE[b.dataset.act], id); } catch (err) { toast('Não deu: ' + (err?.message || 'sem ligação')); }
+  setTimeout(() => { b.disabled = false; }, 700);
+});
+
+let musicTarget = null;          // Echo escolhido na folha
+let musicQuery = '', musicResults = null, musicSeq = 0;
+
+// Igual a falar com a Alexa: ela procura no serviço de música predefinido da conta.
+async function askAlexa(text, label) {
+  const ent = registry.entities.find((e) => e.entity_id === musicTarget);
+  if (!ent) { toast('Nenhum Echo disponível'); return; }
+  const id = ent.entity_id;
+  const before = states[id]?.attributes.media_title;
+  const sentAt = Date.now() / 1000 - 2;
+  await ha.send({ type: 'call_service', domain: 'alexa_devices', service: 'send_text_command', service_data: { device_id: ent.device_id, text_command: text } });
+  toast(`Pedido à Alexa: ${label}`);
+  setTimeout(async () => {
+    const s = states[id];
+    if (s?.state === 'playing' && s.attributes.media_title) {
+      if (s.attributes.media_title === before) toast(`Continua a tocar: ${before}`);
+      return;
+    }
+    const refusal = await amazonRefusal(sentAt);
+    if (refusal?.kind === 'rate') toast('A Amazon recusou o pedido: recebeu demasiados pedidos seguidos. Espere uns minutos antes de tentar de novo, ou peça por voz.');
+    else if (refusal) toast('A Amazon recusou o pedido. Tente mais tarde, ou peça por voz.');
+    else toast('A Alexa ainda não começou a tocar. Pode não ter encontrado a música.');
+  }, 15_000);
+}
+
+// O Home Assistant aceita o comando logo; se a Amazon o recusar, só fica no registo dele.
+async function amazonRefusal(since) {
+  if (DEMO) return null;
+  try {
+    const res = await fetch('/_casa/api/music/refusal?since=' + since, { headers: { Authorization: 'Bearer ' + await accessToken() } });
+    return res.ok ? (await res.json()).refusal : null;
+  } catch { return null; }
+}
+// "Música (feat. Fulano)" confunde o pedido: fica só o título.
+const spokenTitle = (t) => t.replace(/\s*[([](feat|ft|with|com|part)\b[^)\]]*[)\]]/gi, '').trim() || t;
+
+const DEMO_SONGS = [['Canção de Exemplo', 'Artista Um', 'Álbum A', 201], ['Outra Canção (feat. Alguém)', 'Artista Dois', 'Álbum B', 185], ['Noite Longa', 'Artista Três', 'Álbum C', 254]]
+  .map(([title, artist, album, duration]) => ({ title, artist, album, duration, cover: '' }));
+async function musicSearch(q) {
+  if (DEMO) return DEMO_SONGS;
+  const res = await fetch('/_casa/api/music/search?q=' + encodeURIComponent(q), { headers: { Authorization: 'Bearer ' + await accessToken() } });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return (await res.json()).results;
+}
+
+function buildMusic() {
+  const players = mediaPlayers().map((e) => e.entity_id);
+  if (!players.includes(musicTarget)) musicTarget = players.find(mediaActive) || players[0] || null;
+  $('#sheet-body').innerHTML = `
+    ${players.length > 1 ? `<div class="pills music-players">${players.map((id) => `<button type="button" class="pill ${id === musicTarget ? 'sel' : ''}" data-player="${id}">${escapeHtml(nameOf(id))}</button>`).join('')}</div>` : ''}
+    <div class="music-vol"></div>
+    <form class="music-form" role="search">${icon('search')}<input type="search" enterkeyhint="search" autocomplete="off" maxlength="120" placeholder="Música, artista ou álbum" aria-label="Procurar música" value="${escapeHtml(musicQuery)}"></form>
+    <div class="music-list" aria-live="polite"></div>`;
+  const vol = rangeControl('Volume', 'volume', 0, 100, (v) => `${v} %`, (v) => {
+    ha.service('media_player', 'volume_set', musicTarget, { volume_level: v / 100 }).catch(() => toast('Não foi possível mudar o volume'));
+  });
+  $('.music-vol').appendChild(vol.wrap);
+  sheetControls = { vol };
+  for (const b of document.querySelectorAll('.music-players button')) b.addEventListener('click', () => {
+    musicTarget = b.dataset.player;
+    for (const o of b.parentElement.children) o.classList.toggle('sel', o === b);
+    updateSheet();
+  });
+  const input = $('.music-form input');
+  let wait = null;
+  const run = () => { clearTimeout(wait); musicQuery = input.value.trim(); runMusicSearch(); };
+  input.addEventListener('input', () => { clearTimeout(wait); wait = setTimeout(run, 450); });
+  $('.music-form').addEventListener('submit', (e) => { e.preventDefault(); input.blur(); run(); });
+  $('.music-list').addEventListener('click', async (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    navigator.vibrate?.(8);
+    const t = b.dataset.i !== undefined ? musicResults[+b.dataset.i] : null;
+    b.classList.add('busy');
+    try {
+      if (t) await askAlexa(`toca a música ${spokenTitle(t.title)} de ${t.artist}`, `${t.title}, de ${t.artist}`);
+      else await askAlexa(`toca ${musicQuery}`, musicQuery);
+    } catch (err) { toast('Não deu: ' + (err?.message || 'sem ligação')); }
+    b.classList.remove('busy');
+  });
+  renderMusicList();
+  if (matchMedia('(pointer: fine)').matches) input.focus();
+}
+
+async function runMusicSearch() {
+  const seq = ++musicSeq;
+  if (musicQuery.length < 2) { musicResults = null; renderMusicList(); return; }
+  renderMusicList('A procurar…');
+  let error = '';
+  try { const r = await musicSearch(musicQuery); if (seq !== musicSeq) return; musicResults = r; }
+  catch { if (seq !== musicSeq) return; musicResults = null; error = 'A lista de músicas não respondeu, mas podes pedir na mesma pelo botão acima.'; }
+  renderMusicList(error);
+}
+
+function renderMusicList(note = '') {
+  const box = $('.music-list');
+  if (!box) return;
+  if (musicQuery.length < 2) { box.innerHTML = '<p class="note">Escolhe uma música da lista e a Alexa toca-a no serviço de música predefinido da tua conta.</p>'; return; }
+  const direct = `<button type="button" class="music-row direct"><span class="music-cover">${icon('music')}</span><span class="music-text"><b>Pedir “${escapeHtml(musicQuery)}”</b><small>Serve para artistas, álbuns, playlists e rádios</small></span></button>`;
+  const rows = (musicResults || []).map((t, i) => `<button type="button" class="music-row" data-i="${i}">
+      <span class="music-cover">${icon('music')}${t.cover ? `<img src="${escapeHtml(t.cover)}" alt="" loading="lazy">` : ''}</span>
+      <span class="music-text"><b>${escapeHtml(t.title)}</b><small>${escapeHtml([t.artist, t.album].filter(Boolean).join(' · '))}</small></span>
+      <small class="music-dur">${t.duration ? mmss(t.duration) : ''}</small></button>`).join('');
+  const msg = note || (musicResults && !musicResults.length ? 'Nada encontrado com esse nome.' : '');
+  box.innerHTML = direct + (msg ? `<p class="note">${escapeHtml(msg)}</p>` : '') + (note === 'A procurar…' ? '' : rows);
+}
+
+function demoMedia() {
+  registry.entities.push({ entity_id: 'media_player.demo_echo', platform: 'alexa_devices', device_id: 'demo_echo' });
+  states['media_player.demo_echo'] = { state: 'playing', lc: Date.now() / 1000, attributes: {
+    friendly_name: 'Echo da sala', media_title: 'Canção de Exemplo', media_artist: 'Artista Um', media_album_name: 'Álbum A', media_duration: 201,
+    media_position: 42, media_position_updated_at: new Date().toISOString(), volume_level: 0.4, supported_features: 22061, entity_picture: '/_casa/icon-512.png' } };
 }
 
 /* ---------- histórico de consumo (folha "Energia", aberta pelo chip de hoje) ---------- */
@@ -1464,13 +1722,13 @@ function renderAlerts() {
     const running = on && a.flag && states[a.flag].state === 'on';
     return `<div class="extra-row alert-row ${on ? 'on' : ''}">
       <span class="extra-icon">${icon(info.icon)}</span>
-      <span class="extra-text"><b>${escapeHtml(a.name)}</b><small>${running ? `<span class="run-text">${info.run} desde as ${since(states[a.flag].lc)}</span> · aviso quando acabar` : on ? info.text : 'Desligado: não avisa.'}</small></span>
+      <span class="extra-text"><b>${escapeHtml(a.name)}${info.color ? `<i class="alert-color" style="--c:${info.color}" title="Cor das luzes"></i>` : ''}</b><small>${running ? `<span class="run-text">${info.run} desde as ${since(states[a.flag].lc && states[a.flag].lc - (info.lag || 0))}</span> · aviso quando acabar` : on ? info.text : 'Desligado: não avisa.'}</small></span>
       <button class="switch ${on ? 'on' : ''}" type="button" role="switch" aria-checked="${on}" aria-label="${escapeHtml(a.name)}" data-alert="${a.id}"><i></i></button>
     </div>`;
   });
   rows.push(`<div class="extra-row alert-row ${s?.enabled ? 'on' : ''}">
       <span class="extra-icon">${icon('rain')}</span>
-      <span class="extra-text"><b>Chuva</b><small>${s ? (s.enabled ? `Fecha os estores${s.announce ? ', avisa pela Alexa' : ''} e acende o hall a vermelho. <button type="button" class="inline-link" id="alerts-rain-more">Mais opções</button>` : 'Desligado: não fecha os estores.') : 'A carregar…'}</small></span>
+      <span class="extra-text"><b>Chuva<i class="alert-color" style="--c:rgb(255,0,0)" title="Cor das luzes"></i></b><small>${s ? (s.enabled ? `Fecha os estores${s.announce ? ', avisa pela Alexa' : ''} e acende o hall a vermelho. <button type="button" class="inline-link" id="alerts-rain-more">Mais opções</button>` : 'Desligado: não fecha os estores.') : 'A carregar…'}</small></span>
       <button class="switch ${s?.enabled ? 'on' : ''}" type="button" role="switch" aria-checked="${!!s?.enabled}" aria-label="Chuva" id="alerts-rain" ${s ? '' : 'disabled'}><i></i></button>
     </div>`);
   box.innerHTML = `
@@ -1557,6 +1815,7 @@ function renderScenes() {
     { key: 'color', icon: 'palette', label: 'Cor das luzes', run: () => openSheet({ room: ALL }) },
     { key: 'open', icon: 'sunrise', label: 'Abrir estores', run: () => sceneRun('cover', 'open_cover', scenes.covers) },
     { key: 'close', icon: 'sunset', label: 'Fechar estores', run: () => sceneRun('cover', 'close_cover', scenes.covers) },
+    ...(mediaPlayers().length ? [{ key: 'music', icon: 'music', label: 'Música', run: () => openSheet('music') }] : []),
     { key: 'alerts', icon: 'bell', label: 'Alertas', run: () => openSheet('alerts') },
   ];
   const el = $('#scenes');
@@ -1594,6 +1853,7 @@ function openSheet(item) {
   else if (item === 'weather') buildWeather();
   else if (item === 'alerts') buildAlerts();
   else if (item === 'energy') buildEnergy();
+  else if (item === 'music') buildMusic();
   else if (item.room) buildRoom(item.room);
   else if (item.domain === 'light') buildLight(item);
   else if (item.domain === 'cover') buildCover(item);
@@ -2058,6 +2318,18 @@ function updateSheet() {
     power.hidden = true;
     return;
   }
+  if (item === 'music') {
+    const a = states[musicTarget]?.attributes;
+    const active = musicTarget && mediaActive(musicTarget);
+    $('#sheet-title').textContent = 'Música';
+    $('#sheet-sub').textContent = active ? `${a.media_title}${a.media_artist ? ` · ${a.media_artist}` : ''}` : musicTarget ? nameOf(musicTarget) : 'Nenhum Echo disponível';
+    icEl.innerHTML = icon('music'); icEl.classList.toggle('on', !!active); icEl.style.setProperty('--glow', '140, 202, 255');
+    power.hidden = true;
+    const v = a?.volume_level;
+    $('#sheet-body .music-vol').hidden = typeof v !== 'number';
+    if (typeof v === 'number') sheetControls.vol?.set(Math.round(v * 100));
+    return;
+  }
   if (item === 'alerts') {
     const list = alertList();
     const n = list.filter((a) => states[a.id].state === 'on').length + (rain?.settings?.enabled ? 1 : 0);
@@ -2179,6 +2451,7 @@ async function start() {
     for (const k of Object.keys(states)) delete states[k];
     structureKey = '';
     await ha.subscribe({ type: 'subscribe_entities' }, (ev) => { applyDiff(ev); scheduleRender(); });
+    if (DEMO) demoMedia();
     refreshExtras();
     refreshEnergy();
     refreshRain();
