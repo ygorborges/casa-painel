@@ -28,6 +28,9 @@ Modo demonstração, sem login: `http://localhost:8440/?demo`. Usa `static/demo.
 - Ações rápidas: acender e apagar todas as luzes, cor/tom/brilho de todas, abrir e fechar os estores.
 - Consumo agora e de hoje (kWh e custo) vêm do painel de Energia do HA. As luzes sem medição usam uma estimativa pela potência nominal e pelo brilho.
 
+- As pílulas do cabeçalho abrem os outros sites da casa na mesma máquina: Casa em Dia (porta 8420) e Ofertas (8450).
+- `GET /_casa/api/energy?month=AAAA-MM` (`energy.py`, com token do HA) devolve o total de um mês, igual ao da folha Consumo. É o que o Casa em Dia mostra ao lado da conta de energia.
+
 ## No painel de cada aparelho
 
 - **Bloquear estado**: esta app recusa ligar, desligar ou ajustar o aparelho; as ações rápidas passam por cima dele. Não impede a Alexa, o próprio Home Assistant nem o botão físico.

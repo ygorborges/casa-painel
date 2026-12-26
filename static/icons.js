@@ -17,6 +17,8 @@ const P = {
   expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
   shrink: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
   home: '<path d="M4 11 12 4l8 7"/><path d="M6 10v10h12V10"/><path d="M10 20v-5h4v5"/>',
+  wallet: '<path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h12v4M3.5 7.5V17a2 2 0 0 0 2 2H19a1.5 1.5 0 0 0 1.5-1.5v-7A1.5 1.5 0 0 0 19 9H6A2.5 2.5 0 0 1 3.5 7.5z"/><path d="M16.5 14h.01"/>',
+  tag: '<path d="M3.5 12.2V4.5a1 1 0 0 1 1-1h7.7l8.3 8.3a1.5 1.5 0 0 1 0 2.1l-6.2 6.2a1.5 1.5 0 0 1-2.1 0z"/><circle cx="8" cy="8" r="1.4"/>',
   moonOff: '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>',
   sunrise: '<path d="M12 3v3M5.6 7.6l1.4 1.4M18.4 7.6 17 9M3 15h18M7 15a5 5 0 0 1 10 0"/><path d="M8 19h8"/>',
   sunset: '<path d="M3 15h18M7 15a5 5 0 0 1 10 0"/><path d="M8 19h8M12 9V3m0 6-2.5-2.5M12 9l2.5-2.5"/>',

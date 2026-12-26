@@ -372,6 +372,20 @@ async def api_rain(request: web.Request) -> web.Response:
     return web.json_response(rain.public())
 
 
+async def api_energy(request: web.Request) -> web.Response:
+    """Total de energia de um mês (?month=AAAA-MM), igual ao da folha Consumo. Usado pelo Casa em Dia."""
+    await require_auth(request)
+    import energy
+    month = request.query.get("month", "")
+    if not energy.MONTH.fullmatch(month):
+        raise web.HTTPBadRequest(text="month inválido (AAAA-MM)")
+    try:
+        return web.json_response(await energy.month_total(request.app["api"], HA_URL, ha_token() or "", month))
+    except Exception as exc:
+        log.warning("Energia do mês %s: %s", month, exc)
+        raise web.HTTPBadGateway(text="O Home Assistant não respondeu")
+
+
 async def api_rain_settings(request: web.Request) -> web.Response:
     await require_auth(request)
     body = await request.json()
@@ -446,6 +460,7 @@ def make_app() -> web.Application:
     app.router.add_post("/_casa/api/as-light", api_as_light)
     app.router.add_post("/_casa/api/critical", api_critical)
     app.router.add_get("/_casa/api/rain", api_rain)
+    app.router.add_get("/_casa/api/energy", api_energy)
     app.router.add_post("/_casa/api/rain-settings", api_rain_settings)
     app.router.add_post("/_casa/api/timers", api_timer_add)
     app.router.add_post("/_casa/api/loops", api_loops)

@@ -2293,6 +2293,12 @@ if (fsSupported) {
   document.addEventListener('click', resume, true);
 }
 
+// Pílulas para os outros sites da casa: mesma máquina, outra porta.
+for (const a of document.querySelectorAll('.site-link')) {
+  a.href = `http://${location.hostname}:${a.dataset.port}`;
+  a.insertAdjacentHTML('afterbegin', icon(a.dataset.icon));
+}
+
 $('#login-mark').innerHTML = icon('home');
 $('#login-btn').addEventListener('click', goToLogin);
 renderClock();
