@@ -1527,6 +1527,9 @@ function buildMusic() {
     try {
       if (act === 'play' && where !== 'play') await queueAdd(song, where === 'top');
       else if (act === 'play') await askAlexa({ song: songOf(song) }, `${song.title}, de ${song.artist}`);
+      // REVIEW(Codex): A opção direta também aceita o nome de uma música e ignora
+      // o diálogo da fila. Avaliar o comportamento para esse caminho e testar com
+      // reprodução ativa, preservando pedidos de artistas e playlists.
       else if (act === 'text') await askAlexa({ text: musicQuery }, musicQuery);
       else if (act === 'add') await queueAdd(song);
       else if (act === 'next') await queueNext(musicTarget, id);
@@ -1606,10 +1609,11 @@ function musicQueueHtml() {
 
 /* ---------- luzes com a música (corre no servidor do painel) ---------- */
 
-const ml = { enabled: false, lights: [], mode: '50', sens: 80, active: [], palette: [], govee: [], cover_modes: [], own_modes: [], missing: [] };
+const ml = { enabled: false, lights: [], mode: '50', sens: 80, active: [], palette: [], govee: [], cover_modes: [], single_modes: [], missing: [] };
 const mlActive = (id) => ml.active.includes(id);
-const ML_OWN = { '04': 'Flash na batida', '02': 'Fluido', '06': 'Movimento', '00': 'Volume', '07': 'Arco-íris' };
-const mlModeName = (m) => ML_OWN[m] || `Capa ${ml.cover_modes.indexOf(m) + 1}`;
+// Nomes dos modos na app Govee, traduzidos.
+const ML_MODES = { 50: 'Tocha', '4d': 'Skittles', '4e': 'Candy Crush', '4f': 'Fusão', 51: 'Brilhante', 32: 'Separação', '04': 'Ritmo', '00': 'Energia', '02': 'Saltitar', '06': 'Batida', '08': 'Ressalto', '07': 'Spray' };
+const mlModeName = (m) => ML_MODES[m] || m;
 const mlCanUse = () => registry ? registry.entities.map((e) => e.entity_id).filter((id) => id.startsWith('light.') && states[id] && supportsColor(id)) : [];
 const areaName = (id) => { const e = registry.entities.find((x) => x.entity_id === id); return registry.areas.get(e?.area_id || registry.devices.get(e?.device_id)?.area_id)?.name || 'Outros'; };
 
@@ -1650,8 +1654,8 @@ function renderMusicLights() {
       <button class="switch ${ml.enabled ? 'on' : ''}" type="button" role="switch" aria-checked="${ml.enabled}" aria-label="Luzes com a música" data-ml="toggle"><i></i></button>
     </div>${!mlOpen ? '' : `<div class="ml-body">
       ${[...rooms].map(([name, ids]) => `<div class="ml-room"><small>${escapeHtml(name)}</small><div class="chips">${ids.map(pill).join('')}</div></div>`).join('')}
-      ${beat ? `<div class="ml-room"><small>Ritmo das luminárias, com as cores da capa</small><div class="chips">${ml.cover_modes.map(mode).join('')}</div></div>
-      <div class="ml-room"><small>Ritmo das luminárias, com cores próprias</small><div class="chips">${ml.own_modes.map(mode).join('')}</div></div>
+      ${beat ? `<div class="ml-room"><small>Ritmo das luminárias: várias cores da capa ao mesmo tempo</small><div class="chips">${ml.cover_modes.map(mode).join('')}</div></div>
+      <div class="ml-room"><small>Ritmo das luminárias: uma cor da capa de cada vez</small><div class="chips">${ml.single_modes.map(mode).join('')}</div></div>
       <div class="ml-sens"></div>` : ''}
       ${ml.missing.length ? `<p class="note music-notice">${icon('alert')}<span>Não encontrei na rede: ${ml.missing.map((id) => escapeHtml(nameOf(id))).join(', ')}. Confirma o Controlo LAN na app Govee.</span></p>` : ''}
       <p class="note">As luzes acendem quando a música começa e voltam ao que estavam quando acaba. Mudar uma luz à mão tira-a da música até à próxima vez.</p>
@@ -1683,7 +1687,7 @@ function buildMusicLights() {
   });
 }
 
-const demoMl = { enabled: false, lights: [], mode: '50', sens: 80, active: [], palette: [], govee: [], cover_modes: ['50', '4d', '4e', '4f', '51', '32'], own_modes: ['04', '02', '06', '00', '07'], missing: [] };
+const demoMl = { enabled: false, lights: [], mode: '50', sens: 80, active: [], palette: [], govee: [], cover_modes: ['50', '4d', '4e', '4f', '51', '32'], single_modes: ['04', '00', '02', '06', '08', '07'], missing: [] };
 function demoMusicLights(path, body) {
   if (path.endsWith('/release')) { demoMl.active = demoMl.active.filter((id) => !body.entity_ids.includes(id)); return; }
   Object.assign(demoMl, body);

@@ -6,7 +6,8 @@
 - No fim da música as luzes voltam ao que estavam, incluindo as que estavam apagadas.
 - Quem mexer numa luz à mão (cor, branco, efeito ou apagar) fica com ela até à próxima sessão.
 
-Os quadros das Govee não são oficiais: https://github.com/mikefdy/ha-govee-lan-music
+Os quadros das Govee não são oficiais. Formato e nomes: https://github.com/mikefdy/ha-govee-lan-music e
+https://github.com/teh-hippo/ha-govee-led-ble/issues/343 (captura da app com uma H6076).
 """
 import asyncio
 import base64
@@ -29,10 +30,11 @@ STEP = {"fast": 0.5, "slow": 1.0}   # TP-Link aguentam passos curtos; AiDot, 1 p
 WHITE_K = 6500           # cor a repor quando não se sabe a que a luz tinha antes de ser apagada
 DEFAULT_PALETTE = [[285, 65], [225, 75], [325, 70]]
 
-# Modos de música da H6076. Os de "capa" aceitam 7 cores; os outros usam as cores da luminária.
+# Modos de música da H6076. Os primeiros levam 7 cores; os outros, uma só: recebem uma cor da capa de
+# cada vez. Sem cor indicada a luminária escolhe sozinha e não muda com a música.
 GOVEE_COVER_MODES = ("50", "4d", "4e", "4f", "51", "32")
-GOVEE_OWN_MODES = ("04", "02", "06", "00", "07")
-GOVEE_MODES = GOVEE_COVER_MODES + GOVEE_OWN_MODES
+GOVEE_SINGLE_MODES = ("04", "00", "02", "06", "08", "07")
+GOVEE_MODES = GOVEE_COVER_MODES + GOVEE_SINGLE_MODES
 GOVEE_SKU = "H6076"
 
 
@@ -107,14 +109,15 @@ def frame(hexa: str) -> str:
     return base64.b64encode(b + bytes([check])).decode()
 
 
-def govee_frames(mode: str, sens: int, palette: list) -> list[str]:
+def govee_frames(mode: str, sens: int, palette: list, turn: int = 0) -> list[str]:
     s = f"{max(0, min(99, sens)):02x}"
-    if mode in GOVEE_OWN_MODES:
-        return [frame(f"33050f{mode}{s}")]
+    if mode in GOVEE_SINGLE_MODES:
+        style = "01" if mode == "04" else ""          # o 04 (Ritmo) tem mais um byte: 1 = dinâmico
+        return [frame(f"33050f{mode}{s}{style}01" + bytes(hs_rgb(palette[turn % len(palette)])).hex())]
     c = [bytes(hs_rgb(palette[i % len(palette)])).hex() for i in range(7)]
     tail = "020061" if mode == "32" else ""
     return [frame(f"a300010241{mode}07" + "".join(c[:4])), frame("a3ff" + "".join(c[4:]) + tail),
-            frame(f"33050f{mode}{s}01ff")]
+            frame(f"33050f{mode}{s}00")]
 
 
 def find_govee(host: str) -> dict[str, str]:
@@ -222,8 +225,7 @@ class MusicLights:
         self.odd: dict[str, int] = {}            # leituras seguidas com uma cor que não é nossa
         self.last_music = time.time()
         self.quiet_until = 0.0                   # aviso a piscar: não mandar cores nem tirar conclusões
-        self.govee_sig = None
-        self.govee_again = 0.0
+        self.govee_sent: dict[str, tuple] = {}   # luminária -> (quadros, instante) do último envio
         self.missing: list[str] = []
         self.lock = asyncio.Lock()
 
@@ -255,7 +257,7 @@ class MusicLights:
     def public(self) -> dict:
         return {**self.conf, "active": sorted(self.session["saved"]) if self.session else [],
                 "palette": self.palette if self.session else [], "govee": sorted(self.govee_ids),
-                "cover_modes": GOVEE_COVER_MODES, "own_modes": GOVEE_OWN_MODES,
+                "cover_modes": GOVEE_COVER_MODES, "single_modes": GOVEE_SINGLE_MODES,
                 "missing": self.missing if self.session else []}
 
     def configure(self, body: dict) -> None:
@@ -332,6 +334,7 @@ class MusicLights:
         if palette != self.palette:
             self.before = {e: s[-1][1] for e, s in self.sent.items() if s}
             self.palette, self.changed_at = palette, time.time()
+            log.info("Luzes com a música: cores da capa %s", palette)
 
     # ----- entrar e sair -----
 
@@ -341,7 +344,7 @@ class MusicLights:
             self.session["saved"][entity]["was"] = self.last_on[entity]
         self.sent.pop(entity, None)
         self.odd.pop(entity, None)
-        self.govee_sig = None
+        self.govee_sent.pop(entity, None)
         self._save()
 
     async def _restore(self, entity: str, saved: dict) -> None:
@@ -473,22 +476,30 @@ class MusicLights:
         await self._govee_tick(states, now)
 
     async def _govee_tick(self, states: dict, now: float) -> None:
-        mine = [e for e in self.session["saved"] if e in self.govee_ids]
-        c = self.conf
-        colors = self.palette if c["mode"] in GOVEE_COVER_MODES else None
-        sig = json.dumps([sorted(mine), c["mode"], c["sens"], colors])
-        if not mine or (sig == self.govee_sig and not (self.govee_again and now >= self.govee_again)):
+        """Manda a cada luminária o modo com as cores da música atual, sempre que alguma coisa mude."""
+        c, order = self.conf, [e for e in self.conf["lights"] if e in self.session["saved"]]
+        todo = {}
+        for i, e in enumerate(order):
+            if e not in self.govee_ids:
+                continue
+            frames = govee_frames(c["mode"], c["sens"], self.palette, int(now / (HOLD + FADE)) + i)
+            last = self.govee_sent.get(e)
+            if not last or last[0] != frames or (e in self.missing and now - last[1] > 60):
+                todo[e] = frames
+        if not todo:
             return
-        off = [e for e in mine if states.get(e, {}).get("state") != "on"]
+        off = [e for e in todo if states.get(e, {}).get("state") != "on"]
         if off:
             await self._light("turn_on", off)
             await asyncio.sleep(0.5)
-        lost = await self.govee.play([self.govee_ids[e] for e in mine], govee_frames(c["mode"], c["sens"], self.palette))
-        self.missing = [e for e in mine if self.govee_ids[e] in lost]
-        # UDP não confirma a entrega: manda uma segunda vez pouco depois de cada mudança.
-        self.govee_again = 0.0 if sig == self.govee_sig else now + 2
-        self.govee_sig = sig
-        for e in mine:
+        for again in (False, True):            # o UDP não confirma a entrega: vai duas vezes
+            if again:
+                await asyncio.sleep(0.3)
+            for e, frames in todo.items():
+                lost = await self.govee.play([self.govee_ids[e]], frames)
+                self.missing = sorted({*self.missing, e} if lost else {*self.missing} - {e})
+        for e, frames in todo.items():
+            self.govee_sent[e] = (frames, now)
             self.sent.setdefault(e, [(now, self.palette[0])])
 
     def _step(self) -> None:
