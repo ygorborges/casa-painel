@@ -40,6 +40,17 @@ Modo demonstração, sem login: `http://localhost:8440/?demo`. Usa `static/demo.
 
 Ficam em `data/estado.json` (fora do git), valendo para todos os aparelhos. API: `GET /_casa/api/state`, `POST /_casa/api/locks`, `POST /_casa/api/critical`, `POST /_casa/api/as-light`, `POST /_casa/api/timers`, `DELETE /_casa/api/timers/<id>`, todas exigindo um token válido do HA (conferido no próprio HA).
 
+## Música na Alexa
+
+- `music.py`; precisa da integração Alexa Devices. A busca usa o catálogo público do Deezer e quem toca é a Alexa, no serviço de música predefinido da conta.
+- **Mais pedidas**: conta uma música quando foi pedida, por voz ou pelo painel, e começou mesmo a tocar; as que uma rádio ou playlist escolhe não contam. Na primeira vez, importa o que o Home Assistant ainda guarda (cerca de 10 dias). O título e o artista das músicas pedidas vão ao Deezer para encontrar a capa.
+- **Fila**: a integração não dá acesso à fila da Alexa, por isso o servidor segue a posição da música e pede a seguinte um pouco antes de a atual acabar, mesmo com a app fechada. "Alexa, próxima" também avança a fila. Depois de 30 min sem música, a fila para até alguém tocar em "Tocar a fila".
+- Tudo fica em `data/musica.json`.
+
+Com uma música a tocar, em pausa ou na fila, tocar noutra pergunta se é para tocar já, pôr no topo ou pôr no fim.
+
+**Luzes com a música** (`music_lights.py`): um interruptor na folha Música e no cartão. Enquanto a Alexa toca, as luzes escolhidas passam devagar pelas cores da capa e as luminárias Govee H6076 reagem ao som com o microfone delas (pela rede local, com o Controlo LAN ligado na app Govee; os comandos não são oficiais, ver [ha-govee-lan-music](https://github.com/mikefdy/ha-govee-lan-music)). No fim, as luzes voltam ao que estavam. Mudar uma luz à mão tira-a da música até à próxima vez.
+
 ## Chuva
 
 - Por baixo da saudação, uma frase com a chuva das próximas horas ("Chuva leve até às 17h", "Sem chuva nas próximas 12 horas"). Tocar nela, ou no tempo, abre a folha **Tempo**.

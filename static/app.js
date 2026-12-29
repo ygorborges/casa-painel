@@ -257,10 +257,7 @@ function model() {
 
 /* ---------- bloqueios e temporizadores (guardados no servidor da app) ---------- */
 
-const extras = { locks: new Set(), timers: [], asLights: new Set(), critical: new Set(), loops: {}, offset: 0, version: 0 };
-// Transição suave (corre no servidor da app): { entity_id: { speed } }.
-const loopOf = (id) => extras.loops[id]?.speed || null;
-const LOOP_SPEEDS = [['slow', 'Lenta'], ['medium', 'Média'], ['fast', 'Rápida']];
+const extras = { locks: new Set(), timers: [], asLights: new Set(), critical: new Set(), offset: 0, version: 0 };
 const isLocked = (id) => extras.locks.has(id);
 const isCritical = (id) => extras.critical.has(id);
 const UNLOCK_WORD = 'desbloquear';
@@ -277,19 +274,20 @@ let extrasSig = '';
 function applyExtras(data) {
   if (data.now) extras.offset = data.now * 1000 - Date.now();
   // A releitura a cada 15 s não redesenha o painel se nada mudou (não apaga o que se está a escrever).
-  const sig = JSON.stringify([data.locks, data.timers, data.as_lights, data.critical, data.loops]);
+  if (data.music) applyQueues(data.music);
+  const sig = JSON.stringify([data.locks, data.timers, data.as_lights, data.critical, data.music_lights]);
   if (sig === extrasSig) return;
   extrasSig = sig;
   extras.locks = new Set(data.locks);
   extras.timers = data.timers;
   extras.asLights = new Set(data.as_lights || []);
   extras.critical = new Set(data.critical || []);
-  extras.loops = data.loops || {};
+  if (data.music_lights) Object.assign(ml, data.music_lights);
   extras.version++;
   scheduleRender();
 }
 
-const demoExtras = { locks: [], timers: [], as_lights: [], critical: [], loops: {} };
+const demoExtras = { locks: [], timers: [], as_lights: [], critical: [] };
 async function api(method, path, body) {
   if (DEMO) {
     if (path === '/locks') {
@@ -307,12 +305,12 @@ async function api(method, path, body) {
       if (body.light) demoExtras.as_lights.push(body.entity_id);
     } else if (path === '/timers' && method === 'POST') {
       demoExtras.timers.push({ id: Math.random().toString(36).slice(2), ...body });
-    } else if (path === '/loops') {
-      for (const id of body.entity_ids) { if (body.speed) demoExtras.loops[id] = { speed: body.speed, colors: body.colors || null }; else delete demoExtras.loops[id]; }
+    } else if (path.startsWith('/music-lights')) {
+      demoMusicLights(path, body);
     } else if (path.startsWith('/timers/')) {
       demoExtras.timers = demoExtras.timers.filter((t) => t.id !== path.slice(8));
     }
-    const data = { locks: [...demoExtras.locks], timers: [...demoExtras.timers].sort((a, b) => a.due - b.due), as_lights: [...demoExtras.as_lights], critical: [...demoExtras.critical], loops: { ...demoExtras.loops }, now: Date.now() / 1000 };
+    const data = { locks: [...demoExtras.locks], timers: [...demoExtras.timers].sort((a, b) => a.due - b.due), as_lights: [...demoExtras.as_lights], critical: [...demoExtras.critical], music_lights: { ...demoMl }, now: Date.now() / 1000 };
     applyExtras(data);
     return data;
   }
@@ -434,7 +432,7 @@ function glowOf(id) {
 function stateText(item) {
   const s = states[item.id];
   if (unavailable(item.id)) return 'Indisponível';
-  if (item.domain === 'light') return s.state === 'on' ? `${brightnessPct(s)} % · ${loopOf(item.id) ? 'transição suave' : fmtEst(lightWatts(item.id))}` : 'Desligada';
+  if (item.domain === 'light') return s.state === 'on' ? `${brightnessPct(s)} % · ${mlActive(item.id) ? 'com a música' : fmtEst(lightWatts(item.id))}` : 'Desligada';
   if (item.domain === 'cover') {
     const pos = s.attributes.current_position;
     if (s.state === 'opening') return 'A abrir…';
@@ -557,7 +555,7 @@ function buildRoom(areaId) {
     const min = Math.max(...temps.map((id) => states[id].attributes.min_color_temp_kelvin || 2000));
     const max = Math.min(...temps.map((id) => states[id].attributes.max_color_temp_kelvin || 6500));
     const temp = rangeControl('Tom de todas', 'temp', min, max, (v) => (v < 3300 ? 'Quente' : v < 4800 ? 'Neutro' : 'Frio') + ` · ${v} K`,
-      (v) => { stopLoops(ids.filter(supportsTemp)); return roomService(areaId, 'turn_on', { color_temp_kelvin: v }, supportsTemp); });
+      (v) => { mlRelease(ids.filter(supportsTemp)); return roomService(areaId, 'turn_on', { color_temp_kelvin: v }, supportsTemp); });
     body.appendChild(temp.wrap);
     sheetControls.temp = temp;
   }
@@ -573,14 +571,10 @@ function buildRoom(areaId) {
       b.className = 'swatch';
       b.style.setProperty('--c', hsCss(hs));
       b.setAttribute('aria-label', `Cor ${hs[0]}°`);
-      b.addEventListener('click', () => { navigator.vibrate?.(6); stopLoops(ids.filter(supportsColor)); roomService(areaId, 'turn_on', { hs_color: hs }, supportsColor); });
+      b.addEventListener('click', () => { navigator.vibrate?.(6); mlRelease(ids.filter(supportsColor)); roomService(areaId, 'turn_on', { hs_color: hs }, supportsColor); });
       grid.appendChild(b);
     }
     body.appendChild(wrap);
-    const loop = loopControl(areaId === ALL ? 'Transição suave na casa toda' : 'Transição suave em todas', () => roomLights(areaId).filter((id) => supportsColor(id) && !isLocked(id)));
-    body.appendChild(loop.wrap);
-    sheetControls.loop = loop;
-    sheetControls.loopIds = () => roomLights(areaId).filter(supportsColor);
   }
 }
 
@@ -605,11 +599,6 @@ function updateRoomSheet(areaId) {
   if (litBulbs.length) sheetControls.bright?.set(avg(litBulbs.map((id) => brightnessPct(states[id]))));
   const litTemps = lit.filter((id) => states[id].attributes.color_mode === 'color_temp' && states[id].attributes.color_temp_kelvin);
   if (litTemps.length) sheetControls.temp?.set(avg(litTemps.map((id) => states[id].attributes.color_temp_kelvin)));
-  if (sheetControls.loop) {
-    const cfgs = (sheetControls.loopIds() || []).map((id) => extras.loops[id] || null);
-    const same = cfgs.length && cfgs.every((c) => c && c.speed === cfgs[0].speed && sameColors(c.colors, cfgs[0].colors));
-    sheetControls.loop.set(same ? cfgs[0] : null);
-  }
   for (const b of sheetControls.lights?.children || []) {
     const on = isOn(b.dataset.id);
     b.classList.toggle('on', on);
@@ -703,7 +692,7 @@ function updateTile(item) {
   const locked = isLocked(item.id);
   el.classList.toggle('locked', locked);
   el.classList.toggle('critical', locked && isCritical(item.id));
-  el.classList.toggle('looping', on && !!loopOf(item.id));
+  el.classList.toggle('looping', on && mlActive(item.id));
   const next = timersOf(item.id)[0];
   const badges = [];
   if (locked) badges.push(`<span class="badge" title="${isCritical(item.id) ? 'Equipamento crítico: desbloqueia com a palavra-chave' : 'Estado bloqueado'}">${icon('lock')}</span>`);
@@ -1302,9 +1291,11 @@ function pruneMediaHidden() {
 const mediaChips = () => mediaPlayers().map((e) => e.entity_id).filter((id) => mediaHidden.has(id) && mediaActive(id))
   .map((id) => `<button type="button" class="chip chip-btn chip-media" data-media-show="${id}" title="Mostrar o cartão da música" aria-label="Mostrar o cartão da música: ${escapeHtml(states[id].attributes.media_title)}">${icon('music')}<span>${escapeHtml(states[id].attributes.media_title)}</span></button>`);
 
-let mediaKey = '';
+let mediaKey = '', mediaTitles = '';
 function renderMedia() {
   const box = $('#media');
+  const titles = JSON.stringify(mediaPlayers().map((e) => states[e.entity_id].attributes.media_title));
+  if (titles !== mediaTitles) { mediaTitles = titles; if (music.sig) refreshExtras(); }   // mudou de música: a fila também
   pruneMediaHidden();
   const shown = mediaPlayers().map((e) => e.entity_id).filter((id) => !mediaHidden.has(id));
   const list = shown.filter(mediaActive);
@@ -1312,7 +1303,7 @@ function renderMedia() {
   if (!list.length && !box.hidden && shown.some(mediaBetween)) return;
   const key = JSON.stringify(list.map((id) => {
     const { state, attributes: a } = states[id];
-    return [id, state, a.media_title, a.media_artist, a.media_album_name, a.entity_picture, a.supported_features, a.media_duration];
+    return [id, state, a.media_title, a.media_artist, a.media_album_name, a.entity_picture, a.supported_features, a.media_duration, musicQueue(id), ml.enabled];
   }));
   if (key !== mediaKey) {
     mediaKey = key;
@@ -1330,11 +1321,13 @@ function renderMedia() {
         </button>
         <button type="button" class="media-x" data-act="hide" aria-label="Esconder o cartão" title="Esconder (a música continua)">${icon('close')}</button>
         <div class="media-ctl">
+          <button type="button" class="media-btn ml-btn ${ml.enabled ? 'on' : ''}" data-act="lights" aria-pressed="${ml.enabled}" aria-label="Luzes com a música" title="Luzes com a música">${icon('bulb')}</button>
           ${mediaCan(id, MEDIA_FEAT.PREV) ? btn('prev', 'prev', 'Anterior') : ''}
           ${mediaCan(id, MEDIA_FEAT.PAUSE) ? btn(playing ? 'pause' : 'play', playing ? 'pause' : 'play', playing ? 'Pausar' : 'Retomar', 'main') : ''}
-          ${mediaCan(id, MEDIA_FEAT.NEXT) ? btn('next', 'next', 'Saltar música') : ''}
+          ${mediaCan(id, MEDIA_FEAT.NEXT) || musicQueue(id).items.length ? btn('next', 'next', 'Saltar música') : ''}
         </div>
         ${mediaPos(id) != null ? '<div class="media-prog"><small class="t0"></small><span class="bar"><i></i></span><small class="t1"></small></div>' : ''}
+        ${mediaUpNext(id)}
       </article>`;
     }).join('');
     for (const img of box.querySelectorAll('img')) img.addEventListener('error', () => img.remove());
@@ -1370,23 +1363,98 @@ $('#media').addEventListener('click', async (e) => {
   const id = b.closest('.media-card').dataset.id;
   if (b.dataset.act === 'hide') { hideMedia(id, true); return; }
   if (b.dataset.act === 'open') { musicTarget = id; openSheet('music'); return; }
+  if (b.dataset.act === 'queue') { musicTarget = id; musicQuery = ''; setMusicTab('queue'); openSheet('music'); return; }
+  if (b.dataset.act === 'lights') { musicTarget = id; mlToggle(); return; }
   navigator.vibrate?.(8);
   b.disabled = true;
-  try { await ha.service('media_player', MEDIA_SERVICE[b.dataset.act], id); } catch (err) { toast('Não deu: ' + (err?.message || 'sem ligação')); }
+  try {
+    if (b.dataset.act === 'next' && musicQueue(id).items.length) await queueNext(id);
+    else await ha.service('media_player', MEDIA_SERVICE[b.dataset.act], id);
+  } catch (err) { toast('Não deu: ' + (err?.message || 'sem ligação')); }
   setTimeout(() => { b.disabled = false; }, 700);
 });
 
 let musicTarget = null;          // Echo escolhido na folha
-let musicQuery = '', musicResults = null, musicSeq = 0;
+let musicQuery = '', musicResults = null, musicSeq = 0, musicTitle;
+
+// Fila e ranking vivem no servidor do painel: { entity_id: { items, active, starting, notice } }.
+const music = { queues: {}, sig: '', top: null, topError: false, days: 30 };
+const musicQueue = (id) => music.queues[id] || { items: [], active: false, starting: null, notice: '' };
+const MUSIC_TAB_KEY = 'casa.musicTab';
+let musicTab = (() => { try { return localStorage.getItem(MUSIC_TAB_KEY) === 'queue' ? 'queue' : 'top'; } catch { return 'top'; } })();
+function setMusicTab(tab) { musicTab = tab; try { localStorage.setItem(MUSIC_TAB_KEY, tab); } catch {} }
+
+function applyQueues(queues) {
+  const sig = JSON.stringify(queues);
+  if (sig === music.sig) return;
+  music.sig = sig;
+  music.queues = queues;
+  scheduleRender();
+}
+
+async function musicApi(action, body) {
+  const data = DEMO ? demoMusic(action, body) : await apiJson(body ? 'POST' : 'GET', '/music' + action, body);
+  applyQueues(data.queues);
+  return data;
+}
+
+async function loadTop() {
+  try { music.top = (await musicApi(music.days ? `?days=${music.days}` : '')).top; music.topError = false; }
+  catch { music.topError = true; }
+  renderMusicList();
+}
+
+const songOf = ({ title, artist, cover, duration }) => ({ title, artist, cover, duration });
+
+async function queueAdd(song, top = false) {
+  const r = await musicApi('/add', { entity_id: musicTarget, song: songOf(song), top });
+  toast(r.starting ? `Pedido à Alexa: ${song.title}` : `Na fila, em ${r.position}.º: ${song.title}${r.paused ? '. Começa depois da que está em pausa.' : ''}`);
+}
+
+// Com algo a tocar ou na fila, tocar numa música pergunta o que fazer: 'play', 'top', 'end' ou null (desistiu).
+function askWhere(song) {
+  const n = musicQueue(musicTarget).items.length;
+  const opt = (v, ic, label, hint) => `<button type="button" value="${v}">${icon(ic)}<span><b>${label}</b><small>${hint}</small></span></button>`;
+  const dlg = document.createElement('dialog');
+  dlg.className = 'where';
+  dlg.setAttribute('aria-label', 'Onde pôr a música');
+  dlg.innerHTML = `<div class="where-song">${songCover(song)}${songText(song)}</div>
+    ${opt('play', 'play', 'Tocar agora', n ? 'Interrompe a atual; a fila continua depois' : 'Interrompe a atual')}
+    ${opt('top', 'up', n ? 'No topo da fila' : 'A seguir', n ? 'É a próxima a tocar' : 'Entra na fila e toca quando a atual acabar')}
+    ${!n ? '' : opt('end', 'queueAdd', 'No fim da fila', `Depois ${n === 1 ? 'da música que já lá está' : `das ${n} que já lá estão`}`)}
+    <button type="button" class="where-no" value="">Cancelar</button>`;
+  for (const img of dlg.querySelectorAll('img')) img.addEventListener('error', () => img.remove());
+  document.body.appendChild(dlg);
+  return new Promise((done) => {
+    dlg.addEventListener('keydown', (e) => e.stopPropagation());     // Esc fecha só isto, não a folha
+    dlg.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b || e.target === dlg) dlg.close(b?.value || ''); });
+    dlg.addEventListener('close', () => { dlg.remove(); done(dlg.returnValue || null); });
+    dlg.showModal();
+  });
+}
+
+async function queueNext(id, itemId) {
+  const r = await musicApi('/next', { entity_id: id, id: itemId });
+  if (!r.sent) toast('A Alexa ainda está a responder ao pedido anterior');
+}
+
+// Linha "A seguir" no cartão do que está a tocar.
+function mediaUpNext(id) {
+  const q = musicQueue(id), song = q.starting || q.items[0];
+  if (!song) return '';
+  const more = q.items.length - (q.starting ? 0 : 1);
+  const label = q.starting ? 'A pedir à Alexa' : q.active ? 'A seguir' : 'Fila parada';
+  return `<button type="button" class="media-up" data-act="queue" aria-label="Abrir a fila">${icon('queue')}<span>${label}: <b>${escapeHtml(song.title)}</b>${song.artist ? ` · ${escapeHtml(song.artist)}` : ''}</span>${more > 0 ? `<small>+${more}</small>` : ''}</button>`;
+}
 
 // Igual a falar com a Alexa: ela procura no serviço de música predefinido da conta.
-async function askAlexa(text, label) {
-  const ent = registry.entities.find((e) => e.entity_id === musicTarget);
-  if (!ent) { toast('Nenhum Echo disponível'); return; }
-  const id = ent.entity_id;
+// `what` é { song } (do catálogo) ou { text } ("toca …": artistas, álbuns, playlists).
+async function askAlexa(what, label) {
+  const id = musicTarget;
+  if (!id) { toast('Nenhum Echo disponível'); return; }
   const before = states[id]?.attributes.media_title;
   const sentAt = Date.now() / 1000 - 2;
-  await ha.send({ type: 'call_service', domain: 'alexa_devices', service: 'send_text_command', service_data: { device_id: ent.device_id, text_command: text } });
+  await musicApi('/play', { entity_id: id, ...what });
   toast(`Pedido à Alexa: ${label}`);
   setTimeout(async () => {
     const s = states[id];
@@ -1409,9 +1477,6 @@ async function amazonRefusal(since) {
     return res.ok ? (await res.json()).refusal : null;
   } catch { return null; }
 }
-// "Música (feat. Fulano)" confunde o pedido: fica só o título.
-const spokenTitle = (t) => t.replace(/\s*[([](feat|ft|with|com|part)\b[^)\]]*[)\]]/gi, '').trim() || t;
-
 const DEMO_SONGS = [['Canção de Exemplo', 'Artista Um', 'Álbum A', 201], ['Outra Canção (feat. Alguém)', 'Artista Dois', 'Álbum B', 185], ['Noite Longa', 'Artista Três', 'Álbum C', 254]]
   .map(([title, artist, album, duration]) => ({ title, artist, album, duration, cover: '' }));
 async function musicSearch(q) {
@@ -1427,6 +1492,7 @@ function buildMusic() {
   $('#sheet-body').innerHTML = `
     ${players.length > 1 ? `<div class="pills music-players">${players.map((id) => `<button type="button" class="pill ${id === musicTarget ? 'sel' : ''}" data-player="${id}">${escapeHtml(nameOf(id))}</button>`).join('')}</div>` : ''}
     <div class="music-vol"></div>
+    <div class="music-lights"></div>
     <form class="music-form" role="search">${icon('search')}<input type="search" enterkeyhint="search" autocomplete="off" maxlength="120" placeholder="Música, artista ou álbum" aria-label="Procurar música" value="${escapeHtml(musicQuery)}"></form>
     <div class="music-list" aria-live="polite"></div>`;
   const vol = rangeControl('Volume', 'volume', 0, 100, (v) => `${v} %`, (v) => {
@@ -1434,10 +1500,12 @@ function buildMusic() {
   });
   $('.music-vol').appendChild(vol.wrap);
   sheetControls = { vol };
+  buildMusicLights();
   for (const b of document.querySelectorAll('.music-players button')) b.addEventListener('click', () => {
     musicTarget = b.dataset.player;
     for (const o of b.parentElement.children) o.classList.toggle('sel', o === b);
     updateSheet();
+    renderMusicList();
   });
   const input = $('.music-form input');
   let wait = null;
@@ -1448,15 +1516,27 @@ function buildMusic() {
     const b = e.target.closest('button');
     if (!b) return;
     navigator.vibrate?.(8);
-    const t = b.dataset.i !== undefined ? musicResults[+b.dataset.i] : null;
-    b.classList.add('busy');
+    const { do: act, i, id, v } = b.dataset;
+    if (act === 'tab') { setMusicTab(v); renderMusicList(); if (v === 'top') loadTop(); return; }
+    if (act === 'days') { music.days = +v; music.top = null; renderMusicList(); loadTop(); return; }
+    const song = i !== undefined ? (musicQuery.length >= 2 ? musicResults : music.top)[+i] : null;
+    const row = b.closest('.music-item') || b;
+    let where = 'play';
+    if (act === 'play' && (mediaActive(musicTarget) || musicQueue(musicTarget).items.length || musicQueue(musicTarget).starting)) { where = await askWhere(song); if (!where) return; }
+    row.classList.add('busy');
     try {
-      if (t) await askAlexa(`toca a música ${spokenTitle(t.title)} de ${t.artist}`, `${t.title}, de ${t.artist}`);
-      else await askAlexa(`toca ${musicQuery}`, musicQuery);
+      if (act === 'play' && where !== 'play') await queueAdd(song, where === 'top');
+      else if (act === 'play') await askAlexa({ song: songOf(song) }, `${song.title}, de ${song.artist}`);
+      else if (act === 'text') await askAlexa({ text: musicQuery }, musicQuery);
+      else if (act === 'add') await queueAdd(song);
+      else if (act === 'next') await queueNext(musicTarget, id);
+      else await musicApi('/' + act, { entity_id: musicTarget, id, to: v ? +v : 0 });   // move, remove, clear
     } catch (err) { toast('Não deu: ' + (err?.message || 'sem ligação')); }
-    b.classList.remove('busy');
+    row.classList.remove('busy');
   });
+  musicShown = '';
   renderMusicList();
+  loadTop();
   if (matchMedia('(pointer: fine)').matches) input.focus();
 }
 
@@ -1470,17 +1550,146 @@ async function runMusicSearch() {
   renderMusicList(error);
 }
 
+const songCover = (t) => `<span class="music-cover">${icon('music')}${t.cover ? `<img src="${escapeHtml(t.cover)}" alt="" loading="lazy">` : ''}</span>`;
+const songText = (t, extra = '') => `<span class="music-text"><b>${escapeHtml(t.title)}</b><small>${escapeHtml([t.artist, extra].filter(Boolean).join(' · '))}</small></span>`;
+const sideBtn = (act, ic, label, data = '') => `<button type="button" class="music-side" data-do="${act}" ${data} aria-label="${escapeHtml(label)}" title="${escapeHtml(label.split(':')[0])}">${icon(ic)}</button>`;
+// Tocar na linha toca já (com algo a tocar ou na fila, pergunta onde); o botão ao lado põe na fila.
+const songRow = (t, i, end, lead = '', extra = '') => `<div class="music-item"><button type="button" class="music-row" data-do="play" data-i="${i}" title="Tocar">${lead}${songCover(t)}${songText(t, extra)}${end}</button>${sideBtn('add', 'queueAdd', `Pôr na fila: ${t.title}`, `data-i="${i}"`)}</div>`;
+
+let musicShown = '';
 function renderMusicList(note = '') {
   const box = $('.music-list');
   if (!box) return;
-  if (musicQuery.length < 2) { box.innerHTML = '<p class="note">Escolhe uma música da lista e a Alexa toca-a no serviço de música predefinido da tua conta.</p>'; return; }
-  const direct = `<button type="button" class="music-row direct"><span class="music-cover">${icon('music')}</span><span class="music-text"><b>Pedir “${escapeHtml(musicQuery)}”</b><small>Serve para artistas, álbuns, playlists e rádios</small></span></button>`;
-  const rows = (musicResults || []).map((t, i) => `<button type="button" class="music-row" data-i="${i}">
-      <span class="music-cover">${icon('music')}${t.cover ? `<img src="${escapeHtml(t.cover)}" alt="" loading="lazy">` : ''}</span>
-      <span class="music-text"><b>${escapeHtml(t.title)}</b><small>${escapeHtml([t.artist, t.album].filter(Boolean).join(' · '))}</small></span>
-      <small class="music-dur">${t.duration ? mmss(t.duration) : ''}</small></button>`).join('');
+  const html = musicQuery.length < 2 ? musicHome() : musicFound(note);
+  if (html === musicShown) return;    // a releitura da fila não mexe no que está igual
+  musicShown = html;
+  box.innerHTML = html;
+  for (const img of box.querySelectorAll('img')) img.addEventListener('error', () => img.remove());
+}
+
+function musicFound(note) {
+  const direct = `<button type="button" class="music-row direct" data-do="text"><span class="music-cover">${icon('music')}</span><span class="music-text"><b>Pedir “${escapeHtml(musicQuery)}”</b><small>Serve para artistas, álbuns, playlists e rádios</small></span></button>`;
+  const rows = (musicResults || []).map((t, i) => songRow(t, i, `<small class="music-dur">${t.duration ? mmss(t.duration) : ''}</small>`, '', t.album)).join('');
   const msg = note || (musicResults && !musicResults.length ? 'Nada encontrado com esse nome.' : '');
-  box.innerHTML = direct + (msg ? `<p class="note">${escapeHtml(msg)}</p>` : '') + (note === 'A procurar…' ? '' : rows);
+  return direct + (msg ? `<p class="note">${escapeHtml(msg)}</p>` : '') + (note === 'A procurar…' ? '' : rows);
+}
+
+// Sem nada escrito na busca: as mais pedidas e a fila.
+function musicHome() {
+  const n = musicQueue(musicTarget).items.length;
+  const tab = (key, ic, label) => `<button type="button" role="tab" aria-selected="${musicTab === key}" class="${musicTab === key ? 'sel' : ''}" data-do="tab" data-v="${key}">${icon(ic)}${label}</button>`;
+  return `<div class="seg music-tabs" role="tablist">${tab('top', 'chart', 'Mais pedidas')}${tab('queue', 'queue', `Fila${n ? ` · ${n}` : ''}`)}</div>${musicTab === 'queue' ? musicQueueHtml() : musicTopHtml()}`;
+}
+
+function musicTopHtml() {
+  const days = [[30, '30 dias'], [0, 'Sempre']].map(([d, label]) => `<button type="button" class="pill ${music.days === d ? 'sel' : ''}" aria-pressed="${music.days === d}" data-do="days" data-v="${d}">${label}</button>`).join('');
+  const head = `<div class="music-head"><p class="note">Músicas pedidas por voz ou aqui. As que a rádio escolhe não contam.</p><div class="pills">${days}</div></div>`;
+  if (!music.top) return head + `<p class="note">${music.topError ? 'Não consegui ler as mais pedidas.' : 'A carregar…'}</p>`;
+  if (!music.top.length) return head + '<p class="note">Ainda não há músicas pedidas neste período.</p>';
+  let place = 0, last = null;
+  return head + music.top.map((t, i) => {
+    if (t.count !== last) { place = i + 1; last = t.count; }    // empates ficam no mesmo lugar
+    return songRow(t, i, `<small class="music-count" aria-label="${t.count} ${t.count === 1 ? 'pedido' : 'pedidos'}">${t.count}×</small>`, `<span class="music-place ${place <= 3 && t.count > 1 ? 'high' : ''}">${place}</span>`);
+  }).join('');
+}
+
+function musicQueueHtml() {
+  const q = musicQueue(musicTarget), s = states[musicTarget];
+  const playing = s?.state === 'playing', paused = !playing && musicTarget && mediaActive(musicTarget);
+  const notice = q.notice ? `<p class="note music-notice">${icon('alert')}<span>${escapeHtml(q.notice)}</span></p>` : '';
+  const starting = q.starting ? `<div class="music-item starting"><div class="music-row">${songCover(q.starting)}${songText(q.starting)}<small class="music-dur">a pedir…</small></div></div>` : '';
+  if (!q.items.length) return notice + starting + '<p class="note">A fila está vazia. Procura uma música, ou vai às mais pedidas, e toca em ' + icon('queueAdd', 'inline') + ' para a pôr a seguir.</p>';
+  const state = !q.active || (!playing && !paused && !q.starting) ? 'Fila parada' : paused ? 'Em pausa: a fila continua quando a música for retomada' : 'Avança sozinha, mesmo com a app fechada';
+  const rows = q.items.map((t, i) => `<div class="music-item"><button type="button" class="music-row" data-do="next" data-id="${t.id}" title="Tocar já"><span class="music-place">${i + 1}</span>${songCover(t)}${songText(t)}</button>${i ? sideBtn('move', 'up', `Subir na fila: ${t.title}`, `data-id="${t.id}" data-v="${i - 1}"`) : ''}${sideBtn('remove', 'close', `Tirar da fila: ${t.title}`, `data-id="${t.id}"`)}</div>`).join('');
+  return `${notice}<div class="music-head"><p class="note">${state}</p><div class="pills"><button type="button" class="pill" data-do="next">${playing || paused ? 'Passar à seguinte' : 'Tocar a fila'}</button><button type="button" class="pill" data-do="clear">Esvaziar</button></div></div>${starting}${rows}`;
+}
+
+/* ---------- luzes com a música (corre no servidor do painel) ---------- */
+
+const ml = { enabled: false, lights: [], mode: '50', sens: 80, active: [], palette: [], govee: [], cover_modes: [], own_modes: [], missing: [] };
+const mlActive = (id) => ml.active.includes(id);
+const ML_OWN = { '04': 'Flash na batida', '02': 'Fluido', '06': 'Movimento', '00': 'Volume', '07': 'Arco-íris' };
+const mlModeName = (m) => ML_OWN[m] || `Capa ${ml.cover_modes.indexOf(m) + 1}`;
+const mlCanUse = () => registry ? registry.entities.map((e) => e.entity_id).filter((id) => id.startsWith('light.') && states[id] && supportsColor(id)) : [];
+const areaName = (id) => { const e = registry.entities.find((x) => x.entity_id === id); return registry.areas.get(e?.area_id || registry.devices.get(e?.device_id)?.area_id)?.name || 'Outros'; };
+
+async function mlSet(body) {
+  try { await api('POST', '/music-lights', body); } catch (err) { toast('Não deu: ' + (err?.message || 'sem ligação')); }
+  renderMusicLights();
+}
+function mlToggle() {
+  navigator.vibrate?.(8);
+  if (!ml.enabled && !ml.lights.length) { mlOpen = true; renderMusicLights(); if (sheetItem !== 'music') openSheet('music'); toast('Escolhe primeiro as luzes'); return; }
+  mlSet({ enabled: !ml.enabled });
+}
+// Escolher à mão uma cor, tom ou efeito tira essas luzes da música, até à próxima vez.
+function mlRelease(ids) {
+  const on = ids.filter(mlActive);
+  if (on.length) api('POST', '/music-lights/release', { entity_ids: on }).catch(() => {});
+}
+
+let mlOpen = false, mlShown = '';
+function mlStatus() {
+  const n = ml.lights.length, count = `${n} ${n === 1 ? 'luz' : 'luzes'}`;
+  if (!n) return 'Nenhuma luz escolhida';
+  if (!ml.enabled) return `Desligado · ${count}`;
+  return ml.active.length ? `A seguir a música em ${ml.active.length} de ${count}` : `Ligado: ${count} à espera de música`;
+}
+function renderMusicLights() {
+  const box = $('.music-lights');
+  if (!box) return;
+  const dots = ml.active.length ? `<span class="ml-dots">${ml.palette.map((c) => `<i style="--c:${hsCss(c)}"></i>`).join('')}</span>` : '';
+  const rooms = new Map();
+  for (const id of mlCanUse()) { const a = areaName(id); rooms.set(a, [...(rooms.get(a) || []), id]); }
+  const pill = (id) => `<button type="button" class="pill ${ml.lights.includes(id) ? 'sel' : ''}" aria-pressed="${ml.lights.includes(id)}" data-ml-light="${id}" ${isLocked(id) ? 'disabled' : ''}>${escapeHtml(nameOf(id))}${isLocked(id) ? ' 🔒' : ''}</button>`;
+  const mode = (m) => `<button type="button" class="pill ${ml.mode === m ? 'sel' : ''}" aria-pressed="${ml.mode === m}" data-ml-mode="${m}">${mlModeName(m)}</button>`;
+  const beat = ml.lights.some((id) => ml.govee.includes(id));
+  const html = `<div class="extra-row alert-row ${ml.enabled ? 'on' : ''}">
+      <span class="extra-icon">${icon('bulb')}</span>
+      <button type="button" class="ml-head" data-ml="open" aria-expanded="${mlOpen}"><b>Luzes com a música ${dots}</b><small>${mlStatus()} · ${mlOpen ? 'fechar opções' : 'opções'}</small></button>
+      <button class="switch ${ml.enabled ? 'on' : ''}" type="button" role="switch" aria-checked="${ml.enabled}" aria-label="Luzes com a música" data-ml="toggle"><i></i></button>
+    </div>${!mlOpen ? '' : `<div class="ml-body">
+      ${[...rooms].map(([name, ids]) => `<div class="ml-room"><small>${escapeHtml(name)}</small><div class="chips">${ids.map(pill).join('')}</div></div>`).join('')}
+      ${beat ? `<div class="ml-room"><small>Ritmo das luminárias, com as cores da capa</small><div class="chips">${ml.cover_modes.map(mode).join('')}</div></div>
+      <div class="ml-room"><small>Ritmo das luminárias, com cores próprias</small><div class="chips">${ml.own_modes.map(mode).join('')}</div></div>
+      <div class="ml-sens"></div>` : ''}
+      ${ml.missing.length ? `<p class="note music-notice">${icon('alert')}<span>Não encontrei na rede: ${ml.missing.map((id) => escapeHtml(nameOf(id))).join(', ')}. Confirma o Controlo LAN na app Govee.</span></p>` : ''}
+      <p class="note">As luzes acendem quando a música começa e voltam ao que estavam quando acaba. Mudar uma luz à mão tira-a da música até à próxima vez.</p>
+    </div>`}`;
+  if (html === mlShown && box.firstChild) { mlSens?.set(ml.sens); return; }
+  mlShown = html;
+  box.innerHTML = html;
+  const slot = $('.ml-sens', box);
+  mlSens = null;
+  if (slot) {
+    mlSens = rangeControl('Sensibilidade ao som', '', 0, 99, (v) => `${v}`, throttle((v) => mlSet({ sens: v }), 600));
+    slot.appendChild(mlSens.wrap);
+    mlSens.set(ml.sens);
+  }
+}
+let mlSens = null;
+function buildMusicLights() {
+  mlShown = '';
+  renderMusicLights();
+  $('.music-lights').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    const { ml: act, mlLight: id, mlMode: m } = b.dataset;
+    if (act === 'toggle') { mlToggle(); return; }
+    navigator.vibrate?.(6);
+    if (act === 'open') { mlOpen = !mlOpen; renderMusicLights(); }
+    else if (id) mlSet({ lights: ml.lights.includes(id) ? ml.lights.filter((x) => x !== id) : [...ml.lights, id] });
+    else if (m) mlSet({ mode: m });
+  });
+}
+
+const demoMl = { enabled: false, lights: [], mode: '50', sens: 80, active: [], palette: [], govee: [], cover_modes: ['50', '4d', '4e', '4f', '51', '32'], own_modes: ['04', '02', '06', '00', '07'], missing: [] };
+function demoMusicLights(path, body) {
+  if (path.endsWith('/release')) { demoMl.active = demoMl.active.filter((id) => !body.entity_ids.includes(id)); return; }
+  Object.assign(demoMl, body);
+  demoMl.govee = mlCanUse().slice(0, 1);
+  demoMl.active = demoMl.enabled ? [...demoMl.lights] : [];
+  demoMl.palette = demoMl.enabled ? [[285, 65], [225, 75], [325, 70]] : [];
 }
 
 function demoMedia() {
@@ -1488,6 +1697,19 @@ function demoMedia() {
   states['media_player.demo_echo'] = { state: 'playing', lc: Date.now() / 1000, attributes: {
     friendly_name: 'Echo da sala', media_title: 'Canção de Exemplo', media_artist: 'Artista Um', media_album_name: 'Álbum A', media_duration: 201,
     media_position: 42, media_position_updated_at: new Date().toISOString(), volume_level: 0.4, supported_features: 22061, entity_picture: '/_casa/icon-512.png' } };
+}
+
+const demoQueue = { items: [], active: false, starting: null, notice: '' };
+function demoMusic(action, body) {
+  const q = demoQueue, id = 'media_player.demo_echo', extra = {};
+  const play = (t) => ha.emit({ c: { [id]: { '+': { s: 'playing', lc: Date.now() / 1000, a: { media_title: t.title, media_artist: t.artist, media_album_name: t.album || '', media_duration: t.duration || 200, media_position: 0, media_position_updated_at: new Date().toISOString(), entity_picture: t.cover || '' } } } } });
+  if (action === '/play' && body.song) play(body.song);
+  else if (action === '/add') { q.items.splice(body.top ? 0 : q.items.length, 0, { id: String(Math.random()).slice(2, 10), ...body.song }); q.active = true; extra.position = body.top ? 1 : q.items.length; }
+  else if (action === '/next') { const i = Math.max(0, q.items.findIndex((t) => t.id === body.id)); const [t] = q.items.splice(i, 1); if (t) play(t); extra.sent = !!t; }
+  else if (action === '/remove') q.items = q.items.filter((t) => t.id !== body.id);
+  else if (action === '/move') { const i = q.items.findIndex((t) => t.id === body.id); q.items.splice(body.to, 0, ...q.items.splice(i, 1)); }
+  else if (action === '/clear') q.items = [];
+  return { queues: { [id]: structuredClone(q) }, top: DEMO_SONGS.map((t, i) => ({ ...t, count: 7 - 3 * i })), ...extra };
 }
 
 /* ---------- histórico de consumo (folha "Energia", aberta pelo chip de hoje) ---------- */
@@ -1908,107 +2130,6 @@ function rangeControl(label, cls, min, max, format, onSend) {
 const SWATCHES = [[0, 80], [22, 90], [42, 85], [95, 60], [150, 65], [195, 75], [230, 70], [285, 60], [325, 65]];
 const hsCss = ([h, s]) => `hsl(${h} ${Math.min(100, s + 10)}% ${78 - s * 0.25}%)`;
 
-// Paletas prontas: índices nas SWATCHES (vermelho, laranja, amarelo, verde, verde-água, azul-céu, azul, roxo, rosa).
-const LOOP_PRESETS = [['rainbow', 'Arco-íris', null], ['sunset', 'Pôr do sol', [0, 1, 2, 8]], ['ocean', 'Oceano', [5, 6, 4]],
-  ['forest', 'Floresta', [3, 4, 2]], ['candy', 'Doce', [7, 8, 5]], ['fire', 'Fogo', [0, 1, 2]]];
-const sameColors = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
-
-// Transição suave: cores (paleta pronta ou escolhidas à mão, pela ordem dos toques) e velocidade.
-// Corre no servidor; luzes com a mesma velocidade e as mesmas cores ficam sempre na mesma cor.
-function loopControl(label, idsFn) {
-  const wrap = document.createElement('div');
-  wrap.className = 'control loop-control';
-  wrap.innerHTML = `<div class="control-label"><span>${label}</span><small class="loop-hint"></small></div>
-    <div class="chips loop-presets">${LOOP_PRESETS.map(([k, l]) => `<button type="button" class="pill" data-preset="${k}">${l}</button>`).join('')}</div>
-    <div class="swatches loop-swatches"></div>
-    <div class="seg loop-seg">${[['', 'Desligada'], ...LOOP_SPEEDS].map(([k, l]) => `<button type="button" data-speed="${k}">${l}</button>`).join('')}</div>`;
-  const seg = $('.loop-seg', wrap), presets = $('.loop-presets', wrap), grid = $('.loop-swatches', wrap), hint = $('.loop-hint', wrap);
-  grid.style.gridTemplateColumns = `repeat(${SWATCHES.length}, 1fr)`;
-  SWATCHES.forEach((hs, i) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'swatch';
-    b.dataset.i = i;
-    b.style.setProperty('--c', hsCss(hs));
-    b.setAttribute('aria-label', `Incluir a cor ${hs[0]}°`);
-    grid.appendChild(b);
-  });
-  let colors = null;        // null = arco-íris (círculo inteiro); senão lista de [h, s]
-  let speed = null;
-  let picking = null;       // cores escolhidas à mão enquanto ainda há menos de 2
-  const paint = () => {
-    const shown = picking || colors;
-    for (const b of seg.children) b.classList.toggle('sel', (b.dataset.speed || null) === speed);
-    for (const b of presets.children) {
-      const pr = LOOP_PRESETS.find((x) => x[0] === b.dataset.preset);
-      b.classList.toggle('sel', !picking && sameColors(pr[2] && pr[2].map((i) => SWATCHES[i]), colors));
-    }
-    for (const b of grid.children) {
-      const idx = (shown || []).findIndex((c) => sameColors(c, SWATCHES[+b.dataset.i]));
-      b.classList.toggle('picked', idx >= 0);
-      b.dataset.n = idx >= 0 ? idx + 1 : '';
-    }
-    hint.textContent = picking ? 'escolhe pelo menos 2 cores' : colors ? `${colors.length} cores, pela ordem` : 'todas as cores';
-  };
-  const send = async (newSpeed) => {
-    const ids = idsFn();
-    if (!ids.length) { toast('Nenhuma luz de cor disponível'); return; }
-    try {
-      if (newSpeed) {
-        const off = ids.filter((id) => !isOn(id));
-        if (off.length) await ha.service('light', 'turn_on', off);
-      }
-      await api('POST', '/loops', { entity_ids: ids, speed: newSpeed, colors: newSpeed ? colors : undefined });
-    } catch (err) { toast('Não deu: ' + err.message); }
-  };
-  // Mudar as cores com a transição a correr aplica logo; desligada, só escolhe para quando ligar.
-  const changed = () => { paint(); if (speed) send(speed); };
-  seg.addEventListener('click', (e) => {
-    const b = e.target.closest('[data-speed]');
-    if (!b) return;
-    navigator.vibrate?.(6);
-    picking = null;
-    speed = b.dataset.speed || null;
-    paint();
-    send(speed);
-  });
-  presets.addEventListener('click', (e) => {
-    const b = e.target.closest('[data-preset]');
-    if (!b) return;
-    navigator.vibrate?.(6);
-    const pr = LOOP_PRESETS.find((x) => x[0] === b.dataset.preset);
-    picking = null;
-    colors = pr[2] ? pr[2].map((i) => SWATCHES[i]) : null;
-    changed();
-  });
-  grid.addEventListener('click', (e) => {
-    const b = e.target.closest('[data-i]');
-    if (!b) return;
-    navigator.vibrate?.(6);
-    const c = SWATCHES[+b.dataset.i];
-    const cur = [...(picking || colors || [])];
-    const at = cur.findIndex((x) => sameColors(x, c));
-    if (at >= 0) cur.splice(at, 1); else cur.push(c);
-    if (cur.length >= 2) { picking = null; colors = cur; changed(); } else { picking = cur; paint(); }
-  });
-  paint();
-  return {
-    wrap,
-    set(cfg) {
-      if (picking) return;
-      speed = cfg?.speed || null;
-      if (cfg) colors = cfg.colors || null;
-      paint();
-    },
-  };
-}
-
-// Escolher uma cor, tom ou efeito à mão para a transição suave dessas luzes.
-function stopLoops(ids) {
-  const on = ids.filter((id) => loopOf(id));
-  if (on.length) api('POST', '/loops', { entity_ids: on, speed: null }).catch(() => {});
-}
-
 let sheetControls = {};
 function buildLight(item) {
   const a = states[item.id].attributes;
@@ -2020,7 +2141,7 @@ function buildLight(item) {
   const modes = a.supported_color_modes || [];
   if (modes.includes('color_temp')) {
     const min = a.min_color_temp_kelvin || 2000, max = a.max_color_temp_kelvin || 6500;
-    const temp = rangeControl('Tom', 'temp', min, max, (v) => (v < 3300 ? 'Quente' : v < 4800 ? 'Neutro' : 'Frio') + ` · ${v} K`, (v) => { stopLoops([item.id]); return ha.service('light', 'turn_on', item.id, { color_temp_kelvin: v }); });
+    const temp = rangeControl('Tom', 'temp', min, max, (v) => (v < 3300 ? 'Quente' : v < 4800 ? 'Neutro' : 'Frio') + ` · ${v} K`, (v) => { mlRelease([item.id]); return ha.service('light', 'turn_on', item.id, { color_temp_kelvin: v }); });
     body.appendChild(temp.wrap);
     sheetControls.temp = temp;
   }
@@ -2036,13 +2157,10 @@ function buildLight(item) {
       b.className = 'swatch';
       b.style.setProperty('--c', hsCss(hs));
       b.setAttribute('aria-label', `Cor ${hs[0]}°`);
-      b.addEventListener('click', () => { navigator.vibrate?.(6); stopLoops([item.id]); ha.service('light', 'turn_on', item.id, { hs_color: hs }); });
+      b.addEventListener('click', () => { navigator.vibrate?.(6); mlRelease([item.id]); ha.service('light', 'turn_on', item.id, { hs_color: hs }); });
       grid.appendChild(b);
     }
     body.appendChild(wrap);
-    const loop = loopControl('Transição suave', () => (isLocked(item.id) ? [] : [item.id]));
-    body.appendChild(loop.wrap);
-    sheetControls.loop = loop;
   }
   const effects = (a.effect_list || []).filter((e) => e.toLowerCase() !== 'off');
   if (effects.length) {
@@ -2056,7 +2174,7 @@ function buildLight(item) {
       b.className = 'pill';
       b.dataset.effect = name;
       b.textContent = name === 'Off' ? 'Nenhum' : name;
-      b.addEventListener('click', () => { stopLoops([item.id]); ha.service('light', 'turn_on', item.id, { effect: name }); });
+      b.addEventListener('click', () => { mlRelease([item.id]); ha.service('light', 'turn_on', item.id, { effect: name }); });
       box.appendChild(b);
     }
     body.appendChild(wrap);
@@ -2328,6 +2446,11 @@ function updateSheet() {
     const v = a?.volume_level;
     $('#sheet-body .music-vol').hidden = typeof v !== 'number';
     if (typeof v === 'number') sheetControls.vol?.set(Math.round(v * 100));
+    renderMusicLights();
+    if (musicQuery.length < 2) {
+      if (musicTitle !== a?.media_title) { musicTitle = a?.media_title; loadTop(); }   // começou outra: pode ter subido no ranking
+      renderMusicList();
+    }
     return;
   }
   if (item === 'alerts') {
@@ -2363,7 +2486,6 @@ function updateSheet() {
   if (item.domain === 'light') {
     sheetControls.bright?.set(on ? brightnessPct(s) : 1);
     if (sheetControls.temp && s.attributes.color_temp_kelvin) sheetControls.temp.set(s.attributes.color_temp_kelvin);
-    sheetControls.loop?.set(on ? extras.loops[item.id] || null : null);
     if (sheetControls.effects) {
       const cur = (s.attributes.effect || 'off').toLowerCase();
       for (const b of sheetControls.effects.children) b.classList.toggle('sel', b.dataset.effect.toLowerCase() === cur);
@@ -2580,5 +2702,6 @@ setInterval(scheduleRender, 15_000); // contagem dos temporizadores
 setInterval(() => { if (document.visibilityState === 'visible') refreshEnergy(); }, 5 * 60_000);
 setInterval(() => { if (document.visibilityState === 'visible') refreshRain(); }, 10 * 60_000);
 setInterval(() => { if (ha.ws && document.visibilityState === 'visible') refreshExtras(); }, 15_000);
+setInterval(() => { if (sheetItem === 'music' && ha.ws && document.visibilityState === 'visible') refreshExtras(); }, 3000);   // a fila mexe-se sozinha
 renderScenes();
 start();

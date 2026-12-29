@@ -1,12 +1,4 @@
-"""Luzes: transição suave de cores (para todas) e cor real das lâmpadas AiDot.
-
-ColorLoop
-    Modo "Transição suave": o servidor percorre o círculo de cores (hs) nas luzes
-    escolhidas. Todas as luzes com a mesma velocidade seguem o mesmo relógio, por
-    isso ficam sincronizadas. As TP-Link aceitam `transition`, então cada passo é
-    um esbatimento contínuo; as AiDot não aceitam, por isso recebem passos curtos
-    mais frequentes. Para quando a luz é apagada, fica indisponível ou é bloqueada,
-    e faz uma pausa enquanto o script de aviso das luzes do hall está a correr.
+"""Cor real das lâmpadas AiDot no Home Assistant.
 
 AidotSync
     A integração AiDot do HA (2026.12, python-aidot 0.3.59) fixa o color_mode em
@@ -21,7 +13,6 @@ AidotSync
 """
 
 import ast
-import colorsys
 import asyncio
 import ctypes
 import logging
@@ -35,33 +26,6 @@ from aiohttp import ClientTimeout
 log = logging.getLogger("casa.luzes")
 
 FLASH_SCRIPT = "script.piscar_luzes_aviso"
-# Uma volta completa (pelo círculo ou pela paleta escolhida), em segundos.
-SPEEDS = {"slow": 240, "medium": 90, "fast": 30}
-LOOP_SAT = 90
-# Nenhuma das lâmpadas faz transição sozinha: o HA anuncia `transition` nas TP-Link, mas a
-# python-kasa 0.13 ignora-o nas Tapo (L530, L900: "transition is not supported and will be
-# ignored"), e as AiDot nem o anunciam. Por isso o esbatimento é feito com passos pequenos.
-# TP-Link (Tapo) aplicam cada cor na hora: passos de 0,4 s para parecer contínuo.
-# AiDot: 1 passo por segundo (ligação TCP de cada lâmpada; não testado mais rápido).
-STEP_FAST = 0.4
-STEP = 1.0
-LOOP_GRACE = 12         # depois de começar, não interpretar o modo antigo como "alguém mudou"
-
-
-def loop_color(now: float, period: float, colors: list | None) -> list[float]:
-    """Cor [h, s] num instante. Sem paleta: o círculo inteiro. Com paleta: passa de cor em
-    cor, misturando pelo caminho mais curto do círculo. Só depende do relógio, por isso todas
-    as luzes com a mesma velocidade e as mesmas cores estão sempre na mesma cor."""
-    if not colors:
-        return [round((now * 360 / period) % 360, 1), LOOP_SAT]
-    n = len(colors)
-    pos = (now % period) / period * n
-    i, f = int(pos) % n, pos - int(pos)
-    f = f * f * (3 - 2 * f)                     # abranda junto de cada cor escolhida
-    (h1, s1), (h2, s2) = colors[i], colors[(i + 1) % n]
-    dh = ((h2 - h1 + 540) % 360) - 180
-    return [round((h1 + dh * f) % 360, 1), round(s1 + (s2 - s1) * f, 1)]
-
 LOG_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\+00:00 \w+ \(\w+\) \[aidot\.device_client\] (.*)$")
 RECV = re.compile(r"^(\w+):reveive_data : (\{.*\})$")
 SEND = re.compile(r"^(\w+) send_action (\{.*\})$")
@@ -76,9 +40,8 @@ def rgbw_from_int(v: int) -> list[int]:
 
 
 class LightsHelper:
-    def __init__(self, app, ha_url, ha_token, save_state):
-        self.app, self.ha_url, self.ha_token, self.save_state = app, ha_url, ha_token, save_state
-        self.last_sent: dict[str, float] = {}       # loop: último comando por entidade
+    def __init__(self, app, ha_url, ha_token):
+        self.app, self.ha_url, self.ha_token = app, ha_url, ha_token
         self.aidot: dict[str, str] = {}              # dev_id -> entity_id
         self.aidot_refreshed = 0.0
         self.log_seen = 0.0                          # carimbo da última linha lida
@@ -88,18 +51,8 @@ class LightsHelper:
         self.on_since: dict[str, float] = {}
         self.last_poke: dict[str, float] = {}
         self.fixes = 0
-        self.last_tick = 0.0
-        self.loop_groups: list = []
-        self.paused = False                  # [(chave, cfg, rápidas, lentas)]
-        self.group_sent: dict = {}
-        self.sending: dict = {}
-        self.rgbw_ents: set = set()                  # luzes em RGBW (AiDot): recebem a cor em RGB, W = 0                      # (chave, tipo) -> tarefa do passo em curso                   # (chave, 'fast'|'slow') -> instante
 
     # ---------- utilidades ----------
-
-    @property
-    def loops(self) -> dict:
-        return self.app["state"].setdefault("loops", {})
 
     def _headers(self):
         return {"Authorization": "Bearer " + (self.ha_token() or ""), "Content-Type": "application/json"}
@@ -114,96 +67,6 @@ class LightsHelper:
                                         json={"entity_id": entity_id, **data}) as r:
             if r.status >= 400:
                 raise RuntimeError(f"HTTP {r.status}: {(await r.text())[:200]}")
-
-    # ---------- transição suave ----------
-
-    def set_loop(self, entity_ids: list[str], speed: str | None, colors: list | None = None) -> None:
-        loops = self.loops
-        for e in entity_ids:
-            if speed:
-                since = loops.get(e, {}).get("since", time.time())
-                loops[e] = {"speed": speed, "colors": colors, "since": since}
-            else:
-                loops.pop(e, None)
-                self.last_sent.pop(e, None)
-        self.save_state(self.app["state"])
-
-    def _stop(self, entity_id: str, why: str) -> None:
-        if self.loops.pop(entity_id, None) is not None:
-            self.last_sent.pop(entity_id, None)
-            self.save_state(self.app["state"])
-            log.info("Transição suave parada em %s (%s)", entity_id, why)
-
-    async def loop_tick(self, states: dict) -> None:
-        self.paused = states.get(FLASH_SCRIPT, {}).get("state") == "on"
-        if not self.loops or self.paused:
-            return
-        now = time.time()
-        locks = set(self.app["state"].get("locks", []))
-        groups: dict[str, list[str]] = {}            # mesma velocidade + mesmas cores = mesmo comando
-        for e, cfg in list(self.loops.items()):
-            st = states.get(e)
-            if not st or st["state"] in ("unavailable", "unknown"):
-                self._stop(e, "indisponível")
-                continue
-            if st["state"] != "on":
-                self._stop(e, "apagada")
-                continue
-            if e in locks:
-                self._stop(e, "bloqueada")
-                continue
-            a = st["attributes"]
-            started = now - cfg.get("since", now) > LOOP_GRACE
-            eff = (a.get("effect") or "off").lower()
-            if started and eff not in ("off", "none"):
-                self._stop(e, f"efeito {a.get('effect')}")
-                continue
-            if started and a.get("color_mode") == "color_temp" and now - self.last_sent.get(e, 0) > 3:
-                self._stop(e, "alguém escolheu branco")
-                continue
-            key = repr((cfg.get("speed"), cfg.get("colors")))
-            fast = bool(a.get("supported_features", 0) & 32)     # TP-Link (anunciam transition)
-            if "rgbw" in (a.get("supported_color_modes") or []):
-                self.rgbw_ents.add(e)
-            else:
-                self.rgbw_ents.discard(e)
-            groups.setdefault(key, ([], []))[0 if fast else 1].append(e)
-        self.loop_groups = [(k, self.loops[(f or l)[0]], f, l) for k, (f, l) in groups.items()]
-
-    async def loop_send(self) -> None:
-        """Envia o passo de cor. Um só pedido por grupo e por instante: as luzes que recebem
-        no mesmo passo mudam juntas; as AiDot (1 s) e as TP-Link (0,4 s) seguem o mesmo relógio."""
-        now = time.time()
-        for key, cfg, fast, slow in self.loop_groups:
-            hs = loop_color(now, SPEEDS.get(cfg.get("speed"), SPEEDS["medium"]), cfg.get("colors"))
-            for kind, lst, step in (("fast", fast, STEP_FAST), ("slow", slow, STEP)):
-                busy = self.sending.get((key, kind))
-                if not lst or (busy and not busy.done()):
-                    continue                          # o passo anterior ainda não acabou
-                if now - self.group_sent.get((key, kind), 0) < step - 0.05:
-                    continue
-                self.group_sent[(key, kind)] = now
-                # Em paralelo: as TP-Link não ficam à espera das AiDot (mais lentas).
-                self.sending[(key, kind)] = asyncio.create_task(self._send_step(list(lst), hs, now))
-
-    async def _send_step(self, ents: list, hs: list, now: float) -> None:
-        # AiDot: com hs_color, o HA converte para RGB + branco (W) e a lâmpada ignora o W (reporta
-        # W = 0): a cor ficava saturada em vez de pastel e o estado alternava entre as duas a cada
-        # passo (o painel piscava). Mandando já em RGB com W = 0, o que se manda é o que ela mostra.
-        rgbw = [e for e in ents if e in self.rgbw_ents]
-        other = [e for e in ents if e not in self.rgbw_ents]
-        r, g, b = (round(x * 255) for x in colorsys.hsv_to_rgb(hs[0] / 360, hs[1] / 100, 1))
-        calls = []
-        if other:
-            calls.append(self._turn_on(other, {"hs_color": hs}))
-        if rgbw:
-            calls.append(self._turn_on(rgbw, {"rgbw_color": [r, g, b, 0]}))
-        try:
-            await asyncio.gather(*calls)
-            for e in ents:
-                self.last_sent[e] = now
-        except Exception as exc:
-            log.warning("Transição suave %s: %s", ents, exc)
 
     # ---------- cor real das AiDot ----------
 
@@ -286,7 +149,7 @@ class LightsHelper:
                 self.on_since.pop(ent, None)
                 continue
             self.on_since.setdefault(ent, now)
-            if busy or ent in self.loops:
+            if busy or self.app["music_lights"].holds(ent):
                 continue
             rep = self.reports.get(dev)
             if rep and not rep["done"]:
@@ -347,25 +210,11 @@ class LightsHelper:
     # ---------- ciclo ----------
 
     async def run(self) -> None:
-        last_aidot = last_check = 0.0
         while True:
             try:
-                now = time.time()
-                aidot_due = now - last_aidot >= 5
-                if (self.loops and now - last_check >= 1) or aidot_due:
-                    last_check = now
-                    states = await self._states()
-                    await self.loop_tick(states)
-                    if aidot_due:
-                        last_aidot = now
-                        await self.aidot_tick(states)
-                if not self.loops:
-                    self.loop_groups = []
-                elif not self.paused:
-                    await self.loop_send()
+                await self.aidot_tick(await self._states())
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 log.warning("Luzes: %s", exc)
-                await asyncio.sleep(5)
-            await asyncio.sleep(0.1 if self.loops else 1)
+            await asyncio.sleep(5)

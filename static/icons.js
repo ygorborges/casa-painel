@@ -36,6 +36,8 @@ const P = {
   pause: '<path d="M8.5 5.5v13M15.5 5.5v13" stroke-width="3"/>',
   next: '<path d="M6 5.8v12.4L15 12z" fill="currentColor"/><path d="M18 5.8v12.4"/>',
   prev: '<path d="M18 5.8v12.4L9 12z" fill="currentColor"/><path d="M6 5.8v12.4"/>',
+  queue: '<path d="M4 6.5h16M4 12h9M4 17.5h9"/><path d="M16 11.5v7l5-3.5z" fill="currentColor"/>',
+  queueAdd: '<path d="M4 6.5h16M4 12h9M4 17.5h7"/><path d="M17.5 12v8M13.5 16h8"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
   bread: '<path d="M6 20.5v-8.6A3.6 3.6 0 0 1 4 8.6C4 5.5 7.6 3.5 12 3.5s8 2 8 5.1a3.6 3.6 0 0 1-2 3.3v8.6z"/><path d="M9.5 8.5l1.3 2M13.3 8l1.3 2"/>',
   chart: '<path d="M4 20h16"/><path d="M7 16v-4M12 16V7M17 16v-7"/>',

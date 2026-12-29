@@ -1,13 +1,30 @@
-"""Busca de músicas para a folha "Música" do painel.
+"""Música na Alexa: busca, ranking das mais pedidas e fila.
 
-Usa o catálogo público do Deezer (sem conta nem chave) só para encontrar o título, o artista e a
-capa. Quem toca é a Alexa, no serviço de música predefinido da conta, com um comando de texto
-enviado pelo navegador ao Home Assistant. Só o texto pesquisado sai para o Deezer.
+- Busca: catálogo público do Deezer (sem conta nem chave), só para o título, o artista e a capa.
+- Pedidos: quem toca é a Alexa, no serviço de música predefinido da conta, com um comando de texto.
+- Ranking: conta uma música quando foi pedida (por voz ou pelo painel) e começou mesmo a tocar. As
+  que a rádio ou uma playlist escolhem sozinhas não contam. Os pedidos por voz vêm da entidade
+  "Evento de voz" do Echo.
+- Fila: a integração não dá acesso à fila da Alexa, por isso vive aqui. O servidor segue a posição
+  da música e pede a seguinte um pouco antes de a atual acabar.
+
+Só saem para o Deezer o texto pesquisado e o título e artista das músicas pedidas (para a capa).
 """
+import asyncio
+import json
+import logging
+import os
 import re
-from datetime import datetime
+import secrets
+import time
+import unicodedata
+from collections import Counter, deque
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
-from aiohttp import ClientTimeout
+from aiohttp import ClientTimeout, WSMsgType
+
+log = logging.getLogger("casa")
 
 DEEZER = "https://api.deezer.com/search"
 
@@ -57,3 +74,579 @@ def amazon_refusal(log_text: str, since: float) -> dict | None:
                 detail = nxt.split(": ", 1)[-1].strip()   # a última linha do traceback: "módulo.Erro: texto"
         return {"kind": "rate" if "Too Many Requests" in detail else "other", "detail": detail[:200]}
     return None
+
+
+# ---------- nomes das músicas ----------
+
+_BRACKETS = re.compile(r"\s*[(\[][^()\[\]]*[)\]]")
+_FEAT = re.compile(r"\s*[(\[](feat|ft|with|com|part)\b[^)\]]*[)\]]", re.I)
+
+
+def _plain(text: str) -> str:
+    text = "".join(c for c in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(c))
+    return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+def title_key(title: str) -> str:
+    """'Deja Vu (feat. JAY-Z) [Homecoming Live]' -> 'deja vu': as versões contam como a mesma música."""
+    return _plain(_BRACKETS.sub("", title or "")) or _plain(title)
+
+
+def main_artist(artist: str) -> str:
+    return re.split(r"\s*[,&;]\s*|\s+(?:feat|ft)\.?\s+", artist or "", maxsplit=1)[0].strip()
+
+
+def song_key(title: str, artist: str) -> str:
+    return f"{title_key(title)}|{_plain(main_artist(artist))}"
+
+
+def spoken(song: dict) -> str:
+    """O comando para a Alexa. 'Música (feat. Fulano)' e listas de artistas confundem o pedido."""
+    title = _FEAT.sub("", song["title"]).strip() or song["title"]
+    artist = main_artist(song.get("artist", ""))
+    return f"toca a música {title} de {artist}" if artist else f"toca a música {title}"
+
+
+# ---------- seguir um Echo ----------
+
+@dataclass
+class Track:
+    title: str
+    artist: str
+    album: str
+    duration: float
+    start: float            # quando se viu começar (epoch)
+    counted: bool = False   # já entrou no ranking
+    natural: bool = False   # veio a seguir a outra que tocou até ao fim (rádio, álbum, playlist)
+
+
+TEXT_COMMAND = re.compile(r"toca a música (.+) de (.+)", re.I)
+VOICE_LAG = 480       # o evento de um comando de texto chega até ~6 min depois; o de voz, quase logo
+SPEECH_WINDOW = 25
+
+
+class Player:
+    """O que um Echo está a tocar e que músicas foram pedidas. Sem rede: também serve para o histórico."""
+
+    def __init__(self, record):
+        self.record = record                    # record(t, música, via)
+        self.state = "idle"
+        self.track: Track | None = None
+        self.recent: deque[Track] = deque(maxlen=8)
+        self.pos, self.pos_at, self.pos_stamp = 0.0, 0.0, None
+        self.ended_at = 0.0                     # quando parou depois de tocar até ao fim (0 = não foi o caso)
+        self.last_playing = 0.0
+        self.asked: list[tuple[float, dict, str]] = []     # pedidos do painel à espera de começar
+        self.voice: tuple[float, dict] | None = None       # pedido por voz à espera de começar
+
+    def elapsed(self, now: float) -> float:
+        return self.pos + (max(0.0, now - self.pos_at) if self.state == "playing" else 0.0)
+
+    def remaining(self, now: float) -> float | None:
+        if self.state != "playing" or not self.track or not self.track.duration:
+            return None
+        return self.track.duration - self.elapsed(now)
+
+    def busy(self, now: float) -> bool:
+        """A tocar, ou em pausa há pouco (ainda pode ser retomada)."""
+        return self.state == "playing" or (self.state == "paused" and now - self.last_playing < 600)
+
+    def on_state(self, now: float, state: str, a: dict, live: bool = True) -> Track | None:
+        """Novo estado do media_player. Devolve a música, se começou uma agora."""
+        before, old = self.state, self.track
+        played = self.elapsed(now)
+        finished = bool(old and old.duration and before == "playing" and played >= old.duration - 8)
+        if before == "playing":
+            self.last_playing = now
+
+        title, artist = a.get("media_title") or "", a.get("media_artist") or ""
+        stamp, pos = a.get("media_position_updated_at"), a.get("media_position")
+        new_pos = None
+        if isinstance(pos, (int, float)) and stamp and stamp != self.pos_stamp:
+            # Ao vivo conta desde agora (não depende de o relógio do HA estar certo com o deste PC).
+            new_pos, self.pos_stamp = float(pos), stamp
+            at = now if live else datetime.fromisoformat(stamp).timestamp()
+
+        fresh = bool(title) and (
+            not old or (title, artist) != (old.title, old.artist)
+            or (state == "playing" and before not in ("playing", "paused"))
+            or (state == "playing" and new_pos is not None and new_pos < 5 and played > 20))
+        self.state = state
+        if new_pos is not None:
+            self.pos, self.pos_at = new_pos, at
+        elif fresh:
+            self.pos, self.pos_at = 0.0, now
+        elif before == "playing" != state or state == "playing" != before:
+            self.pos, self.pos_at = played, now
+        if state == "playing":
+            self.last_playing, self.ended_at = now, 0.0
+        elif state != "paused" and finished:
+            self.ended_at = now
+        if not title:
+            self.track = None
+            return None
+        if not fresh:
+            return None
+
+        track = Track(title, artist, a.get("media_album_name") or "", float(a.get("media_duration") or 0), now,
+                      natural=finished or bool(self.ended_at and now - self.ended_at < 3))
+        self.track = track
+        self.recent.append(track)
+        self._match_asked(track, now)
+        if self.voice and not track.counted and now - self.voice[0] <= SPEECH_WINDOW:
+            self._match_voice(*self.voice, [track])
+        return track
+
+    # ----- que músicas foram pedidas -----
+
+    def ask(self, now: float, song: dict, via: str) -> None:
+        self.asked.append((now, song, via))
+
+    def _count(self, track: Track, song: dict, via: str) -> None:
+        track.counted = True
+        self.record(track.start, {**song, "duration": song.get("duration") or track.duration}, via)
+
+    def _match_asked(self, track: Track, now: float) -> None:
+        self.asked = [x for x in self.asked if now - x[0] < 60]
+        for same in (lambda s: title_key(s["title"]) == title_key(track.title),
+                     lambda s: _plain(main_artist(s["artist"])) == _plain(main_artist(track.artist))):
+            for x in self.asked:
+                if same(x[1]):
+                    self.asked.remove(x)
+                    self._count(track, x[1], x[2])
+                    return
+
+    def on_voice(self, now: float, a: dict) -> None:
+        if a.get("intent") != "PlayMusicIntent":
+            return
+        text_only = not a.get("voice_reply")    # comandos de texto (os do painel) não têm resposta falada
+        since = now - (VOICE_LAG if text_only else SPEECH_WINDOW)
+        if not self._match_voice(now, a, [t for t in reversed(self.recent) if t.start >= since]):
+            self.voice = (now, a)
+
+    def _match_voice(self, now: float, a: dict, tracks: list[Track]) -> bool:
+        said, reply = a.get("voice_command") or "", a.get("voice_reply") or ""
+        by_text = None if reply else TEXT_COMMAND.fullmatch(said.strip())
+        if by_text:
+            song = {"title": by_text[1], "artist": by_text[2]}
+            hits = [t for t in tracks if title_key(t.title) == title_key(song["title"])] or \
+                   [t for t in tracks if _plain(main_artist(t.artist)) == _plain(main_artist(song["artist"]))]
+        else:
+            # "Bumbum de Ouro de Gloria Groove na conta de…" é uma música; "Chill lo-fi na conta de…"
+            # é uma playlist: só conta se a resposta (ou o pedido) disser o título do que começou a tocar.
+            song = None
+            heard = f" {_plain(_BRACKETS.sub('', reply) or said)} "
+            hits = [t for t in tracks if title_key(t.title)
+                    and (heard.startswith(f" {title_key(t.title)} ") if reply else f" {title_key(t.title)} " in heard)]
+        if not hits:
+            return False
+        if not hits[0].counted:
+            t = hits[0]
+            self._count(t, song or {"title": t.title, "artist": t.artist}, "painel" if by_text else "voz")
+        self.voice = None
+        return True
+
+
+# ---------- ligação ao Home Assistant, ranking e fila ----------
+
+LEAD_START, LEAD_MIN, LEAD_MAX = 3.0, 0.5, 8.0   # segundos antes do fim a que se pede a música seguinte
+START_TIMEOUT = 25       # sem começar ao fim disto, o pedido falhou
+IDLE_OFF = 30 * 60       # sem música há mais do que isto, a fila deixa de avançar sozinha
+MAX_QUEUE = 50
+HISTORY_DAYS = 10        # o que o Home Assistant guarda por defeito
+
+
+def clean_song(raw) -> dict:
+    if not isinstance(raw, dict) or not str(raw.get("title") or "").strip():
+        raise ValueError("falta o título da música")
+    cover = str(raw.get("cover") or "")
+    try:
+        duration = max(0, min(36000, int(raw.get("duration") or 0)))
+    except (TypeError, ValueError):
+        duration = 0
+    return {"title": str(raw["title"]).strip()[:200], "artist": str(raw.get("artist") or "").strip()[:200],
+            "cover": cover[:300] if cover.startswith("https://") else "", "duration": duration}
+
+
+class Music:
+    def __init__(self, session, ha_url: str, token, path):
+        self.session, self.ha_url, self.token, self.path = session, ha_url, token, path
+        self.players: dict[str, Player] = {}
+        self.devices: dict[str, str] = {}        # media_player -> device_id
+        self.voice_of: dict[str, str] = {}       # evento de voz -> media_player
+        self.inflight: dict[str, dict] = {}      # pedido da fila à espera de começar a tocar
+        self.start_now: set[str] = set()
+        self.wait_until: dict[str, float] = {}
+        self.notices: dict[str, dict] = {}
+        self.tasks: set[asyncio.Task] = set()
+        self.since = time.time()
+        self.data = self._load()
+
+    # ----- ficheiro -----
+
+    def _load(self) -> dict:
+        base = {"songs": {}, "requests": [], "queues": {}, "lead": LEAD_START, "imported": False}
+        try:
+            return {**base, **json.loads(self.path.read_text(encoding="utf-8"))}
+        except FileNotFoundError:
+            return base
+        except Exception as exc:
+            log.error("Música: %s ilegível (%s); guardado como .estragado", self.path.name, exc)
+            os.replace(self.path, self.path.with_suffix(".estragado"))
+            return base
+
+    def save(self) -> None:
+        self.path.parent.mkdir(exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    # ----- ranking -----
+
+    def record(self, t: float, song: dict, via: str) -> None:
+        key = song_key(song["title"], song["artist"])
+        known = self.data["songs"].get(key)
+        if not known or (song.get("cover") and not known.get("cover")):
+            self.data["songs"][key] = {"title": song["title"], "artist": main_artist(song["artist"]) if via == "voz" else song["artist"],
+                                       "cover": song.get("cover", ""), "duration": round(song.get("duration") or 0)}
+        self.data["requests"].append([round(t), key, via])
+        self.save()
+        log.info("Música pedida (%s): %s, de %s", via, song["title"], song["artist"])
+        if not self.data["songs"][key]["cover"]:
+            self._spawn(self._find_cover(key))
+
+    def top(self, days: int | None, limit: int = 30) -> list[dict]:
+        since = time.time() - days * 86400 if days else 0
+        count, last = Counter(), {}
+        for t, key, _via in self.data["requests"]:
+            if t >= since:
+                count[key] += 1
+                last[key] = max(t, last.get(key, 0))
+        order = sorted(count, key=lambda k: (-count[k], -last[k]))[:limit]
+        return [{**self.data["songs"][k], "count": count[k], "last": last[k]} for k in order if k in self.data["songs"]]
+
+    async def _find_cover(self, key: str) -> None:
+        """Capa (e nome certo) no catálogo do Deezer. Sem resultado certo fica sem capa."""
+        song = self.data["songs"][key]
+        if song.get("looked"):
+            return
+        title = _BRACKETS.sub("", song["title"]).strip() or song["title"]
+        try:
+            found = await search(self.session, f"{title} {main_artist(song['artist'])}", 10)
+        except Exception as exc:
+            log.info("Música: sem capa para %s (%s)", song["title"], exc)
+            return
+        song["looked"] = True
+        for r in found:
+            if song_key(r["title"], r["artist"]) == key:
+                song.update(cover=r["cover"], artist=r["artist"], duration=song["duration"] or r["duration"])
+                break
+        self.save()
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    # ----- pedidos à Alexa -----
+
+    def _headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.token() or ''}"}
+
+    async def send_text(self, entity: str, text: str) -> None:
+        async with self.session.post(f"{self.ha_url}/api/services/alexa_devices/send_text_command", headers=self._headers(),
+                                     json={"device_id": self.devices[entity], "text_command": text},
+                                     timeout=ClientTimeout(total=15)) as r:
+            if r.status >= 400:
+                raise RuntimeError(f"HTTP {r.status}")
+
+    async def refusal(self, since: float) -> dict | None:
+        async with self.session.get(f"{self.ha_url}/api/hassio/core/logs", params={"lines": "1500"},
+                                    headers=self._headers(), timeout=ClientTimeout(total=10)) as r:
+            r.raise_for_status()
+            return amazon_refusal(await r.text(errors="replace"), since)
+
+    async def play(self, entity: str, song: dict | None, text: str = "") -> None:
+        """Toca já. Uma música do catálogo, ou texto livre ("toca …": artistas, álbuns, playlists)."""
+        if song:
+            self.players[entity].ask(time.time(), song, "painel")
+        await self.send_text(entity, spoken(song) if song else f"toca {text}")
+
+    # ----- fila -----
+
+    def queue(self, entity: str) -> dict:
+        return self.data["queues"].setdefault(entity, {"items": [], "active": False})
+
+    def add(self, entity: str, song: dict, top: bool = False) -> dict:
+        q = self.queue(entity)
+        if len(q["items"]) >= MAX_QUEUE:
+            raise ValueError(f"a fila já tem {MAX_QUEUE} músicas")
+        q["items"].insert(0 if top else len(q["items"]), {"id": secrets.token_hex(4), **song})
+        place = 1 if top else len(q["items"])
+        q["active"] = True
+        self.notices.pop(entity, None)
+        self.save()
+        now, player = time.time(), self.players[entity]
+        if not player.busy(now) and entity not in self.inflight:
+            self.start_now.add(entity)
+            return {"starting": place == 1, "position": place}
+        return {"starting": False, "position": place, "paused": player.state == "paused"}
+
+    def remove(self, entity: str, item_id: str) -> None:
+        q = self.queue(entity)
+        q["items"] = [i for i in q["items"] if i["id"] != item_id]
+        self.save()
+
+    def clear(self, entity: str) -> None:
+        self.queue(entity)["items"] = []
+        self.notices.pop(entity, None)
+        self.save()
+
+    def move(self, entity: str, item_id: str, to: int) -> None:
+        items = self.queue(entity)["items"]
+        item = next((i for i in items if i["id"] == item_id), None)
+        if item:
+            items.remove(item)
+            items.insert(max(0, to), item)
+            self.save()
+
+    async def skip(self, entity: str, item_id: str | None = None) -> bool:
+        """Alguém tocou em 'seguinte' (ou numa música da fila)."""
+        self.notices.pop(entity, None)
+        return await self.play_from_queue(entity, item_id)
+
+    async def play_from_queue(self, entity: str, item_id: str | None = None) -> bool:
+        """Toca já a música seguinte da fila (ou a escolhida); a fila continua depois dela."""
+        q = self.queue(entity)
+        if item_id:
+            self.move(entity, item_id, 0)
+        if not q["items"] or entity in self.inflight:
+            return False
+        q["active"] = True
+        item = q["items"].pop(0)
+        self.save()
+        self.start_now.discard(entity)
+        self.wait_until.pop(entity, None)
+        player, now = self.players[entity], time.time()
+        left = player.remaining(now)
+        self.inflight[entity] = {"item": item, "sent": now, "near_end": left is not None and left <= LEAD_MAX + 1}
+        player.ask(now, item, "fila")
+        try:
+            await self.send_text(entity, spoken(item))
+        except Exception as exc:
+            log.warning("Fila: pedido falhou (%s): %s", item["title"], exc)
+            await self._failed(entity, "O Home Assistant não aceitou o pedido. Volto a tentar daqui a pouco.", 30)
+        return True
+
+    async def _failed(self, entity: str, text: str, wait: float) -> None:
+        """Devolve a música à fila e espera; ao fim de 3 falhas seguidas a fila para."""
+        fl = self.inflight.pop(entity, None)
+        if not fl:
+            return
+        q, item = self.queue(entity), fl["item"]
+        item["tries"] = item.get("tries", 0) + 1
+        q["items"].insert(0, item)
+        if item["tries"] >= 3:
+            item.pop("tries")
+            q["active"] = False
+            text = "A fila parou: a Amazon recusou os pedidos. Tenta mais tarde."
+        else:
+            self.wait_until[entity] = time.time() + wait
+            self.start_now.add(entity)
+        self.notices[entity] = {"t": time.time(), "text": text, "until_start": True}
+        self.save()
+
+    def _started(self, entity: str, track: Track, now: float) -> None:
+        """Começou uma música: era a que a fila pediu?"""
+        fl = self.inflight.get(entity)
+        if not fl:
+            return
+        item = fl["item"]
+        if title_key(item["title"]) != title_key(track.title) and \
+                _plain(main_artist(item["artist"])) != _plain(main_artist(track.artist)):
+            # Pode ser a rádio a continuar enquanto a nossa não chega, ou a Alexa a tocar outra coisa.
+            fl["other"] = not track.natural
+            return
+        del self.inflight[entity]
+        if self.notices.get(entity, {}).get("until_start"):
+            del self.notices[entity]
+        if fl["near_end"]:
+            # Acerta a antecedência com o tempo que a Alexa demora mesmo a responder.
+            took = min(max(now - fl["sent"], LEAD_MIN), LEAD_MAX)
+            self.data["lead"] = round(0.6 * self.data["lead"] + 0.4 * took, 2)
+        self.save()
+
+    async def _tick(self, entity: str) -> None:
+        now, player, q = time.time(), self.players[entity], self.queue(entity)
+        fl = self.inflight.get(entity)
+        if fl:
+            if now - fl["sent"] < START_TIMEOUT:
+                return
+            refused = None
+            try:
+                refused = await self.refusal(fl["sent"] - 2)
+            except Exception as exc:
+                log.info("Fila: não consegui ler o registo do HA: %s", exc)
+            if entity not in self.inflight:
+                return
+            if refused:
+                tries = fl["item"].get("tries", 0) + 1
+                log.warning("Fila: a Amazon recusou %s (%s)", fl["item"]["title"], refused["detail"])
+                await self._failed(entity, "A Amazon recusou o pedido. Volto a tentar daqui a uns minutos.", 120 * tries)
+                return
+            del self.inflight[entity]
+            if not fl.get("other"):
+                log.info("Fila: %s não começou a tocar", fl["item"]["title"])
+                self.notices[entity] = {"t": now, "text": f"A Alexa não encontrou “{fl['item']['title']}”; passei à frente."}
+            if not player.busy(now):
+                self.start_now.add(entity)
+            return
+        if not q["items"]:
+            self.start_now.discard(entity)
+            return
+        if not q["active"] or now < self.wait_until.get(entity, 0):
+            return
+        if entity in self.start_now:
+            self.start_now.discard(entity)
+            if not player.busy(now):       # se entretanto pôs outra coisa a tocar, espera que acabe
+                await self.play_from_queue(entity)
+            return
+        if player.state == "playing":
+            left = player.remaining(now)
+            if left is not None and left <= self.data["lead"]:
+                await self.play_from_queue(entity)
+        elif player.state != "paused" and player.ended_at and 1 <= now - player.ended_at < 120:
+            await self.play_from_queue(entity)      # acabou sem dar tempo de pedir antes do fim
+        elif now - max(player.last_playing, self.since) > IDLE_OFF:
+            q["active"] = False
+            self.save()
+
+    async def _queue_loop(self) -> None:
+        while True:
+            for entity in list(self.players):
+                try:
+                    await self._tick(entity)
+                except Exception:
+                    log.exception("Fila: erro em %s", entity)
+            await asyncio.sleep(0.25)
+
+    def public(self) -> dict:
+        out = {}
+        for entity in self.players:
+            q, fl = self.queue(entity), self.inflight.get(entity)
+            note = self.notices.get(entity)
+            out[entity] = {"items": [{k: v for k, v in i.items() if k != "tries"} for i in q["items"]],
+                           "active": q["active"],
+                           "starting": fl["item"] if fl else None,
+                           "notice": note["text"] if note and time.time() - note["t"] < 600 else ""}
+        return out
+
+    # ----- ligação -----
+
+    async def run(self) -> None:
+        loop_task = asyncio.create_task(self._queue_loop())
+        down = False
+        try:
+            while True:
+                try:
+                    await self._listen()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if not down:
+                        log.warning("Música: sem ligação ao Home Assistant (%s); a tentar de novo", exc or type(exc).__name__)
+                    down = True
+                else:
+                    down = False
+                await asyncio.sleep(5)
+        finally:
+            loop_task.cancel()
+
+    async def _listen(self) -> None:
+        ws = await asyncio.wait_for(self.session.ws_connect(self.ha_url.replace("http", "ws", 1) + "/api/websocket",
+                                                            max_msg_size=0, heartbeat=30), 20)
+        async with ws:
+            await ws.receive_json(timeout=15)
+            await ws.send_json({"type": "auth", "access_token": self.token() or ""})
+            if (await ws.receive_json(timeout=15)).get("type") != "auth_ok":
+                raise RuntimeError("token recusado")
+            await ws.send_json({"id": 1, "type": "config/entity_registry/list"})
+            reg = (await ws.receive_json(timeout=30)).get("result") or []
+            echos = [e for e in reg if e.get("platform") == "alexa_devices" and not e.get("disabled_by")]
+            self.devices = {e["entity_id"]: e["device_id"] for e in echos if e["entity_id"].startswith("media_player.")}
+            by_device = {d: p for p, d in self.devices.items()}
+            self.voice_of = {e["entity_id"]: by_device[e["device_id"]] for e in echos
+                             if e.get("translation_key") == "voice_event" and e.get("device_id") in by_device}
+            for entity in self.devices:
+                self.players.setdefault(entity, Player(self.record))
+            if not self.devices:
+                await asyncio.sleep(300)     # sem Echo: volta a ver mais tarde
+                return
+            if not self.data["imported"]:
+                await self._import_history()
+            await ws.send_json({"id": 2, "type": "subscribe_entities", "entity_ids": [*self.devices, *self.voice_of]})
+            states: dict[str, dict] = {}
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    break
+                data = json.loads(msg.data)
+                if data.get("type") == "event":
+                    self._on_event(states, data["event"])
+            raise RuntimeError("a ligação fechou")
+
+    def _on_event(self, states: dict, ev: dict) -> None:
+        now = time.time()
+        for entity, s in (ev.get("a") or {}).items():
+            states[entity] = {"s": s.get("s"), "a": dict(s.get("a") or {})}
+            if entity in self.players:
+                self.players[entity].on_state(now, states[entity]["s"], states[entity]["a"], live=False)
+        for entity, diff in (ev.get("c") or {}).items():
+            cur = states.get(entity)
+            if not cur:
+                continue
+            plus = diff.get("+") or {}
+            cur["s"] = plus.get("s", cur["s"])
+            cur["a"].update(plus.get("a") or {})
+            for k in (diff.get("-") or {}).get("a") or []:
+                cur["a"].pop(k, None)
+            if entity in self.players:
+                track = self.players[entity].on_state(now, cur["s"], cur["a"])
+                if track:
+                    self._started(entity, track, now)
+            elif entity in self.voice_of and "s" in plus:
+                self._on_voice(self.voice_of[entity], now, cur["a"])
+
+    def _on_voice(self, entity: str, now: float, a: dict) -> None:
+        self.players[entity].on_voice(now, a)
+        # "Alexa, próxima" com músicas na fila: avança a fila, não a rádio.
+        if a.get("intent") in ("NextIntent", "MusicControlIntent") and "proxima" in _plain(a.get("voice_command")).split():
+            q = self.queue(entity)
+            if q["active"] and q["items"] and entity not in self.inflight:
+                self._spawn(self.play_from_queue(entity))
+
+    async def _import_history(self) -> None:
+        """Na primeira vez, preenche o ranking com o que o Home Assistant ainda guarda (~10 dias)."""
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(days=HISTORY_DAYS + 1)
+        for player_id in self.devices:
+            voice_ids = [v for v, p in self.voice_of.items() if p == player_id]
+            async with self.session.get(
+                    f"{self.ha_url}/api/history/period/{start:%Y-%m-%dT%H:%M:%SZ}", headers=self._headers(),
+                    params={"end_time": f"{end:%Y-%m-%dT%H:%M:%SZ}", "filter_entity_id": ",".join([player_id, *voice_ids]),
+                            "significant_changes_only": "0"}, timeout=ClientTimeout(total=60)) as r:
+                r.raise_for_status()
+                rows = [row for series in await r.json() for row in series]
+            self.replay(player_id, rows)
+        self.data["imported"] = True
+        self.save()
+        log.info("Música: %d pedidos importados do histórico", len(self.data["requests"]))
+
+    def replay(self, player_id: str, rows: list[dict]) -> None:
+        player = Player(self.record)
+        for row in sorted(rows, key=lambda x: x["last_updated"]):
+            t = datetime.fromisoformat(row["last_updated"]).timestamp()
+            if row["entity_id"] == player_id:
+                player.on_state(t, row["state"], row["attributes"], live=False)
+            elif row["state"] not in ("unknown", "unavailable"):
+                player.on_voice(t, row["attributes"])
+        self.data["requests"].sort()

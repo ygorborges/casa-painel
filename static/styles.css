@@ -214,7 +214,7 @@ h1 {
 .wxf-sun { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 13px; font-weight: 600; color: var(--muted); padding: 0 4px; }
 .wxf-sun span { display: inline-flex; align-items: center; gap: 6px; }
 .wxf-sun .ic { width: 17px; height: 17px; }
-/* Transição suave: aro de arco-íris a rodar à volta do mosaico */
+/* Luz a seguir a música: aro de arco-íris a rodar à volta do mosaico */
 @property --loop-a { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
 .tile.looping { border-color: transparent; }
 .tile.looping::after { content: ''; position: absolute; inset: 0; border-radius: inherit; padding: 2px; pointer-events: none;
@@ -223,12 +223,6 @@ h1 {
   animation: loop-spin 6s linear infinite; opacity: .85; }
 @keyframes loop-spin { to { --loop-a: 360deg; } }
 @media (prefers-reduced-motion: reduce) { .tile.looping::after { animation: none; } }
-.loop-control .loop-presets { margin-bottom: 10px; }
-.loop-control .loop-swatches { margin-bottom: 12px; }
-.loop-swatches .swatch { position: relative; opacity: .45; transition: opacity .2s, transform .2s; }
-.loop-swatches .swatch.picked { opacity: 1; transform: scale(1.06); box-shadow: 0 0 0 2px var(--sheet), 0 0 0 4px var(--text); }
-.loop-swatches .swatch.picked::after { content: attr(data-n); position: absolute; inset: 0; display: grid; place-items: center; font-size: 12px; font-weight: 800; color: rgba(0,0,0,.6); }
-.loop-seg button.sel { background: linear-gradient(120deg, #ffd6d6, #fff1c7, #d4f7de, #d3f0fb, #e5dcff); color: #1f1a2e; }
 
 /* Folha Consumo (histórico de energia) */
 .en, .en-main, .en-side { display: flex; flex-direction: column; }
@@ -451,6 +445,11 @@ h1 {
 .media-prog .t1 { text-align: right; }
 .media-prog .bar { flex: 1; height: 4px; border-radius: 2px; background: var(--surface-2); overflow: hidden; }
 .media-prog .bar i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--text); }
+.media-up { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; min-height: 36px; margin: -4px -6px -6px; padding: 6px; border-radius: 12px; text-align: left; font-size: 13px; color: var(--muted); transition: background .2s; }
+.media-up:hover { background: var(--surface-2); }
+.media-up .ic { width: 17px; height: 17px; flex-shrink: 0; }
+.media-up span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.media-up b { color: var(--text); font-weight: 600; }
 @media (max-width: 400px) { .media-art { width: 52px; height: 52px; } .media-main { gap: 11px; } .media-btn { width: 40px; height: 40px; } .media-ctl { gap: 2px; } }
 
 .music-players { margin-bottom: 18px; }
@@ -458,7 +457,52 @@ h1 {
 .music-form:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
 .music-form .ic { width: 20px; height: 20px; color: var(--muted); flex-shrink: 0; }
 .music-form input { flex: 1; min-width: 0; padding: 14px 0; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: 16px; }
+.where { width: min(380px, calc(100vw - 32px)); margin: auto; padding: 16px; border: 0; border-radius: 24px; background: var(--sheet); color: var(--text); box-shadow: 0 24px 60px rgba(0, 0, 0, .45); }
+.where::backdrop { background: rgba(0, 0, 0, .5); }
+.where-song { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.where button { width: 100%; display: flex; align-items: center; gap: 14px; margin-top: 8px; padding: 13px 14px; border-radius: 16px; background: var(--surface-2); text-align: left; }
+.where button:hover { background: var(--surface-hover); }
+.where button .ic { width: 21px; height: 21px; flex-shrink: 0; }
+.where button b, .where button small { display: block; }
+.where button small { margin-top: 2px; font-size: 12.5px; color: var(--muted); }
+.where .where-no { justify-content: center; background: none; font-weight: 600; color: var(--muted); }
+.music-lights { margin: 0 0 16px; padding: 12px 14px; border-radius: 18px; background: var(--surface-2); }
+.music-lights .extra-row { display: flex; align-items: center; gap: 12px; margin: 0; padding: 0; border: 0; background: none; }
+.ml-head { flex: 1; min-width: 0; text-align: left; }
+.ml-head b, .ml-head small { display: block; }
+.ml-head small { margin-top: 2px; font-size: 12.5px; color: var(--muted); }
+.ml-dots { display: inline-flex; gap: 4px; margin-left: 6px; vertical-align: 1px; }
+.ml-dots i { width: 11px; height: 11px; border-radius: 50%; background: var(--c); }
+.ml-body { margin-top: 14px; display: grid; gap: 14px; }
+.ml-room > small { display: block; margin-bottom: 7px; font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.ml-body .pill { background: var(--sheet); }
+.ml-body .pill.sel { background: var(--text); color: var(--sheet); }
+.ml-body .pill:disabled { opacity: .5; }
+.ml-body .note, .ml-sens .control { margin: 0; }
+.ml-btn { color: var(--muted); }
+.ml-btn.on, .ml-btn.on:hover { background: #ffb24a; color: #2a1a00; }
 .music-list { min-height: 220px; }
+.music-tabs { margin-bottom: 14px; }
+.music-tabs button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
+.music-tabs .ic { width: 17px; height: 17px; }
+.music-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 2px 8px; }
+.music-head .note { margin: 0; }
+.music-head .pills { display: flex; flex-shrink: 0; gap: 6px; }
+.music-head .pill { padding: 8px 12px; white-space: nowrap; }
+.music-notice { display: flex; gap: 8px; align-items: flex-start; margin: 0 2px 12px; color: var(--text); }
+.music-notice .ic { width: 17px; height: 17px; flex-shrink: 0; margin-top: 1px; color: var(--warn); }
+.music-list .note .ic.inline { display: inline-block; width: 16px; height: 16px; vertical-align: -3px; }
+.music-item { display: flex; align-items: center; }
+.music-item .music-row { flex: 1; min-width: 0; }
+.music-item.busy { opacity: .5; pointer-events: none; }
+.music-item.starting { opacity: .7; }
+.music-side { width: 44px; height: 44px; flex-shrink: 0; border-radius: 50%; display: grid; place-items: center; color: var(--muted); transition: background .2s, color .2s; }
+.music-side:hover { background: var(--surface-2); color: var(--text); }
+.music-side .ic { width: 20px; height: 20px; }
+.music-side + .music-side { margin-left: -6px; }
+.music-place { width: 22px; flex-shrink: 0; text-align: center; font-weight: 700; font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.music-place.high { color: var(--accent); }
+.music-count { color: var(--muted); font-weight: 700; font-variant-numeric: tabular-nums; }
 .music-row { width: 100%; display: flex; align-items: center; gap: 12px; padding: 8px; border-radius: 14px; text-align: left; transition: background .2s; }
 .music-row:hover { background: var(--surface-hover); }
 .music-row.busy { opacity: .5; pointer-events: none; }

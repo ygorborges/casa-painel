@@ -154,17 +154,16 @@ def ha_token() -> str | None:
 
 
 def load_state() -> dict:
+    data = {}
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        return {"locks": list(data.get("locks", [])), "timers": list(data.get("timers", [])),
-                "as_lights": list(data.get("as_lights", [])), "critical": list(data.get("critical", [])),
-                "rain": dict(data.get("rain", {})), "rain_event": dict(data.get("rain_event", {})),
-                "loops": dict(data.get("loops", {}))}
     except FileNotFoundError:
-        return {"locks": [], "timers": [], "as_lights": [], "critical": [], "rain": {}, "rain_event": {}, "loops": {}}
+        pass
     except Exception as exc:
         log.error("estado.json ilegível (%s); a começar vazio", exc)
-        return {"locks": [], "timers": [], "as_lights": [], "critical": [], "rain": {}, "rain_event": {}, "loops": {}}
+    return {**{k: list(data.get(k) or []) for k in ("locks", "timers", "as_lights", "critical")},
+            **{k: dict(data.get(k) or {}) for k in ("rain", "rain_event", "music_lights", "music_lights_later")},
+            "music_lights_session": data.get("music_lights_session")}
 
 
 UNLOCK_WORD = "desbloquear"  # equipamento crítico só se desbloqueia com esta palavra
@@ -201,7 +200,8 @@ async def require_auth(request: web.Request) -> None:
 def public_state(app: web.Application) -> dict:
     st = app["state"]
     return {"locks": st["locks"], "timers": sorted(st["timers"], key=lambda t: t["due"]),
-            "as_lights": st["as_lights"], "critical": st["critical"], "loops": st.get("loops", {}), "now": time.time()}
+            "as_lights": st["as_lights"], "critical": st["critical"], "music_lights": app["music_lights"].public(),
+            "music": app["music"].public(), "now": time.time()}
 
 
 async def api_get(request: web.Request) -> web.Response:
@@ -383,8 +383,17 @@ async def on_startup(app: web.Application) -> None:
     app["rain"] = Rain(app, HA_URL, ha_token, save_state)
     app["rain_task"] = asyncio.create_task(app["rain"].run())
 
+    # Ranking das músicas pedidas e fila de música da Alexa.
+    from music import Music
+    app["music"] = Music(app["api"], HA_URL, ha_token, DATA / "musica.json")
+    app["music_task"] = asyncio.create_task(app["music"].run())
+
+    # Luzes com a música, e a cor real das lâmpadas AiDot.
+    from music_lights import MusicLights
+    app["music_lights"] = MusicLights(app, HA_URL, ha_token, save_state)
+    app["music_lights_task"] = asyncio.create_task(app["music_lights"].run())
     from lights import LightsHelper
-    app["lights"] = LightsHelper(app, HA_URL, ha_token, save_state)
+    app["lights"] = LightsHelper(app, HA_URL, ha_token)
     app["lights_task"] = asyncio.create_task(app["lights"].run())
 
 
@@ -419,17 +428,56 @@ async def api_music_refusal(request: web.Request) -> web.Response:
         since = float(request.query.get("since", "0"))
     except ValueError:
         raise web.HTTPBadRequest(text="since inválido")
-    import music
     try:
-        async with request.app["api"].get(HA_URL + "/api/hassio/core/logs", params={"lines": "1500"},
-                                          headers={"Authorization": f"Bearer {ha_token() or ''}"},
-                                          timeout=ClientTimeout(total=10)) as r:
-            r.raise_for_status()
-            text = await r.text(errors="replace")
+        return web.json_response({"refusal": await request.app["music"].refusal(since)})
     except Exception as exc:
         log.warning("Não consegui ler o registo do HA: %s", exc)
         return web.json_response({"refusal": None, "unknown": True})
-    return web.json_response({"refusal": music.amazon_refusal(text, since)})
+
+
+def music_reply(app: web.Application, **extra) -> web.Response:
+    return web.json_response({"queues": app["music"].public(), **extra})
+
+
+async def api_music(request: web.Request) -> web.Response:
+    """Filas de todos os Echo e as mais pedidas dos últimos ?days=N dias (sem days: desde sempre)."""
+    await require_auth(request)
+    days = request.query.get("days", "")
+    return music_reply(request.app, top=request.app["music"].top(int(days) if days.isdigit() else None))
+
+
+async def api_music_do(request: web.Request) -> web.Response:
+    """Pedidos à Alexa e fila. Corpo: {entity_id, ...}.
+
+    play {song} ou {text}: toca já · add {song, top?}: põe no fim (ou no topo) da fila · next {id?}: toca já a seguinte (ou essa)
+    remove {id} · move {id, to} · clear
+    """
+    await require_auth(request)
+    import music
+    m, action, body = request.app["music"], request.match_info["action"], await request.json()
+    entity, item_id = str(body.get("entity_id", "")), str(body.get("id") or "")
+    if entity not in m.players:
+        raise web.HTTPBadRequest(text="Echo desconhecido ou Home Assistant sem ligação")
+    try:
+        if action == "add":
+            return music_reply(request.app, **m.add(entity, music.clean_song(body.get("song")), bool(body.get("top"))))
+        if action == "play":
+            text = str(body.get("text") or "").strip()[:120]
+            await m.play(entity, None if text else music.clean_song(body.get("song")), text)
+        elif action == "next":
+            return music_reply(request.app, sent=await m.skip(entity, item_id or None))
+        elif action == "remove":
+            m.remove(entity, item_id)
+        elif action == "move":
+            m.move(entity, item_id, int(body.get("to", 0)))
+        elif action == "clear":
+            m.clear(entity)
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text=str(exc))
+    except Exception as exc:
+        log.warning("Música (%s): %s", action, exc)
+        raise web.HTTPBadGateway(text="O Home Assistant não aceitou o pedido")
+    return music_reply(request.app)
 
 
 async def api_energy(request: web.Request) -> web.Response:
@@ -469,26 +517,21 @@ async def api_rain_settings(request: web.Request) -> web.Response:
     return web.json_response(request.app["rain"].public())
 
 
-async def api_loops(request: web.Request) -> web.Response:
-    """Liga/desliga a transição suave. Corpo: {entity_ids, speed: 'slow'|'medium'|'fast'|null, colors?: [[h, s], ...]}."""
+async def api_music_lights(request: web.Request) -> web.Response:
+    """Luzes com a música. Corpo: {enabled?, lights?: [light.*], mode?, sens?: 0-99}."""
+    await require_auth(request)
+    try:
+        request.app["music_lights"].configure(await request.json())
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text=str(exc))
+    return web.json_response(public_state(request.app))
+
+
+async def api_music_lights_release(request: web.Request) -> web.Response:
+    """Alguém escolheu outra cor à mão: essas luzes deixam de seguir a música. Corpo: {entity_ids}."""
     await require_auth(request)
     body = await request.json()
-    ids = [e for e in body.get("entity_ids", []) if isinstance(e, str) and e.startswith("light.")]
-    speed = body.get("speed")
-    if not ids or speed not in (None, "slow", "medium", "fast"):
-        raise web.HTTPBadRequest(text="entity_ids (light.*) e speed slow|medium|fast|null")
-    colors = body.get("colors")
-    if colors is not None:
-        try:
-            colors = [[float(h) % 360, max(0.0, min(100.0, float(sat)))] for h, sat in colors]
-        except (TypeError, ValueError):
-            raise web.HTTPBadRequest(text="colors: lista de [matiz, saturação]")
-        if not 2 <= len(colors) <= 12:
-            raise web.HTTPBadRequest(text="colors: entre 2 e 12 cores")
-    if speed:
-        locked = set(request.app["state"]["locks"])
-        ids = [e for e in ids if e not in locked]
-    request.app["lights"].set_loop(ids, speed, colors)
+    request.app["music_lights"].release([str(e) for e in body.get("entity_ids") or []])
     return web.json_response(public_state(request.app))
 
 
@@ -497,6 +540,8 @@ async def on_cleanup(app: web.Application) -> None:
     app["tapo_task"].cancel()
     app["rain_task"].cancel()
     app["lights_task"].cancel()
+    app["music_task"].cancel()
+    app["music_lights_task"].cancel()
     await app["api"].close()
     await app["session"].close()
 
@@ -521,11 +566,14 @@ def make_app() -> web.Application:
     app.router.add_post("/_casa/api/critical", api_critical)
     app.router.add_get("/_casa/api/rain", api_rain)
     app.router.add_get("/_casa/api/energy", api_energy)
+    app.router.add_get("/_casa/api/music", api_music)
     app.router.add_get("/_casa/api/music/search", api_music_search)
     app.router.add_get("/_casa/api/music/refusal", api_music_refusal)
+    app.router.add_post("/_casa/api/music/{action:play|add|next|remove|move|clear}", api_music_do)
     app.router.add_post("/_casa/api/rain-settings", api_rain_settings)
     app.router.add_post("/_casa/api/timers", api_timer_add)
-    app.router.add_post("/_casa/api/loops", api_loops)
+    app.router.add_post("/_casa/api/music-lights", api_music_lights)
+    app.router.add_post("/_casa/api/music-lights/release", api_music_lights_release)
     app.router.add_delete("/_casa/api/timers/{tid}", api_timer_delete)
     app.router.add_static("/_casa/", STATIC, append_version=False)
     app.router.add_route("*", "/{tail:.*}", proxy)
