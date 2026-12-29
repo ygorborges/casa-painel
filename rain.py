@@ -164,6 +164,10 @@ class Rain:
         if not self.settings()["announce"]:
             return
         try:
+            # Com a TV ligada (auxiliar do HA) a Alexa não fala: ficam as luzes do hall.
+            if (await self._template("{{ is_state('binary_sensor.avisos_em_silencio', 'on') }}")).strip() == "True":
+                log.info("Alexa em silêncio (TV ligada): %s", text)
+                return
             tpl = "{{ states.notify | map(attribute='entity_id') | select('search', '_anunciar$') | list | first | default('') }}"
             ent = (await self._template(tpl)).strip()
             if ent:

@@ -257,7 +257,7 @@ function model() {
 
 /* ---------- bloqueios e temporizadores (guardados no servidor da app) ---------- */
 
-const extras = { locks: new Set(), timers: [], asLights: new Set(), critical: new Set(), offset: 0, version: 0 };
+const extras = { locks: new Set(), timers: [], asLights: new Set(), critical: new Set(), cinema: false, cinemaAuto: true, plex: false, tvFav: null, offset: 0, version: 0 };
 const isLocked = (id) => extras.locks.has(id);
 const isCritical = (id) => extras.critical.has(id);
 const UNLOCK_WORD = 'desbloquear';
@@ -275,7 +275,7 @@ function applyExtras(data) {
   if (data.now) extras.offset = data.now * 1000 - Date.now();
   // A releitura a cada 15 s não redesenha o painel se nada mudou (não apaga o que se está a escrever).
   if (data.music) applyQueues(data.music);
-  const sig = JSON.stringify([data.locks, data.timers, data.as_lights, data.critical, data.music_lights]);
+  const sig = JSON.stringify([data.locks, data.timers, data.as_lights, data.critical, data.music_lights, data.cinema, data.tv_favorites]);
   if (sig === extrasSig) return;
   extrasSig = sig;
   extras.locks = new Set(data.locks);
@@ -283,11 +283,14 @@ function applyExtras(data) {
   extras.asLights = new Set(data.as_lights || []);
   extras.critical = new Set(data.critical || []);
   if (data.music_lights) Object.assign(ml, data.music_lights);
+  if (data.cinema) { extras.plex = data.cinema.plex; extras.cinemaAuto = data.cinema.auto; }
+  if (data.cinema && data.cinema.active !== extras.cinema) { extras.cinema = data.cinema.active; renderScenes(); }
+  extras.tvFav = data.tv_favorites || null;
   extras.version++;
   scheduleRender();
 }
 
-const demoExtras = { locks: [], timers: [], as_lights: [], critical: [] };
+const demoExtras = { locks: [], timers: [], as_lights: [], critical: [], cinema: false, auto: true };
 async function api(method, path, body) {
   if (DEMO) {
     if (path === '/locks') {
@@ -305,12 +308,17 @@ async function api(method, path, body) {
       if (body.light) demoExtras.as_lights.push(body.entity_id);
     } else if (path === '/timers' && method === 'POST') {
       demoExtras.timers.push({ id: Math.random().toString(36).slice(2), ...body });
+    } else if (path === '/tv-favorites') {
+      demoExtras.tvFav = body.sources;
+    } else if (path === '/cinema') {
+      if ('on' in body) demoExtras.cinema = body.on;
+      if ('auto' in body) demoExtras.auto = body.auto;
     } else if (path.startsWith('/music-lights')) {
       demoMusicLights(path, body);
     } else if (path.startsWith('/timers/')) {
       demoExtras.timers = demoExtras.timers.filter((t) => t.id !== path.slice(8));
     }
-    const data = { locks: [...demoExtras.locks], timers: [...demoExtras.timers].sort((a, b) => a.due - b.due), as_lights: [...demoExtras.as_lights], critical: [...demoExtras.critical], music_lights: { ...demoMl }, now: Date.now() / 1000 };
+    const data = { locks: [...demoExtras.locks], timers: [...demoExtras.timers].sort((a, b) => a.due - b.due), as_lights: [...demoExtras.as_lights], critical: [...demoExtras.critical], music_lights: { ...demoMl }, cinema: { active: demoExtras.cinema, auto: demoExtras.auto, plex: true }, tv_favorites: demoExtras.tvFav, now: Date.now() / 1000 };
     applyExtras(data);
     return data;
   }
@@ -474,6 +482,7 @@ function render() {
   }
   renderSummary(rooms);
   renderMedia();
+  renderTv();
   renderWeather();
   if (sheetItem) updateSheet();
 }
@@ -706,6 +715,21 @@ function updateTile(item) {
 let summaryOpen = null;
 let summaryGroups = {};
 
+// Grupos que se recolhem numa pílula (Status e Atalhos): abertos ou não, neste aparelho.
+const FOLD_KEY = 'casa.folds';
+const folds = (() => { try { return { status: false, scenes: false, tv: true, ...JSON.parse(localStorage.getItem(FOLD_KEY)) }; } catch { return { status: false, scenes: false, tv: true }; } })();
+function setFold(key, open) {
+  navigator.vibrate?.(6);
+  folds[key] = open;
+  try { localStorage.setItem(FOLD_KEY, JSON.stringify(folds)); } catch {}
+}
+// Abre da esquerda para a direita. A classe sai logo, senão cada redesenho repetia a animação.
+function reveal(box) {
+  box.classList.add('reveal');
+  setTimeout(() => box.classList.remove('reveal'), 380);
+}
+const foldClose = (cls, label) => `<button type="button" class="${cls} fold-close" data-fold="0" aria-label="Recolher ${label}" title="Recolher">${icon('left')}</button>`;
+
 function renderSummary(rooms) {
   const items = rooms.flatMap((r) => r.items);
   const lights = items.filter((i) => i.light);
@@ -717,7 +741,7 @@ function renderSummary(rooms) {
   const plugsOn = plugs.filter((i) => isOn(i.id)).length;
   const lightsW = items.filter((i) => i.domain === 'light').reduce((acc, i) => acc + lightWatts(i.id), 0);
   const total = items.reduce((acc, i) => acc + (i.power ? watts(i.power) || 0 : 0), 0) + lightsW;
-  summaryGroups = { lights, covers, plugs, dnd: items.filter((i) => i.dnd) };
+  summaryGroups = { lights, covers, plugs, dnd: items.filter((i) => i.dnd), power: items.filter((i) => drawing(i) >= 0.5) };
   const group = (key, cls, html) => `<button type="button" class="chip chip-btn ${cls} ${summaryOpen === key ? 'open' : ''}" data-group="${key}" aria-expanded="${summaryOpen === key}">${html}<em class="chev">${icon('down')}</em></button>`;
   const chips = [];
   chips.push(group('lights', lit ? 'lit' : '', lit ? `<i></i><b>${lit}</b> ${lit === 1 ? 'luz acesa' : 'luzes acesas'}` : '<i></i>Luzes apagadas'));
@@ -729,9 +753,14 @@ function renderSummary(rooms) {
     const cost = energyToday.cost != null ? ` · <b>≈${energyToday.cost.toLocaleString('pt-PT', { style: 'currency', currency: 'EUR' })}</b>` : '';
     chips.push(`<button type="button" class="chip chip-btn pow" data-energy title="Aparelhos medidos e luzes estimadas, desde a meia-noite. Toca para ver o histórico."><i></i><b>≈${kwh} kWh</b> hoje${cost}<em class="chev">${icon('chart')}</em></button>`);
   }
-  if (total >= 1) chips.push(`<span class="chip pow" title="${lightsW ? `Inclui ${fmtEst(lightsW)} estimados das luzes` : ''}"><i></i><b>${lightsW ? '≈' : ''}${fmtWatts(total)}</b> agora</span>`);
-  chips.push(...mediaChips());
-  const html = chips.join('');
+  const status = folds.status
+    ? `<span class="fold-in">${chips.join('')}${foldClose('chip chip-btn', 'o status')}</span>`
+    : `<button type="button" class="chip chip-btn fold-pill" data-fold="1" aria-expanded="false"><i></i>Status<em class="chev">${icon('right')}</em></button>`;
+  const rest = [];
+  if (total >= 1) rest.push(group('power', 'pow', `<i></i><b>${lightsW ? '≈' : ''}${fmtWatts(total)}</b> agora`));
+  if (mediaPlayers().length) rest.push(`<button type="button" class="chip chip-btn chip-music" data-music>${icon('music')}Música</button>`);
+  rest.push(...tvChips(), ...mediaChips());
+  const html = status + rest.join('');
   const box = $('#summary');
   if (box.innerHTML !== html) box.innerHTML = html;
   renderSummaryDetail();
@@ -739,23 +768,35 @@ function renderSummary(rooms) {
   scenes.covers = covers.map((i) => i.id);
 }
 
+// O que um aparelho está a gastar agora (luzes: estimativa).
+const drawing = (i) => (i.domain === 'light' ? lightWatts(i.id) : i.power ? watts(i.power) || 0 : 0);
+
 // Lista completa do grupo aberto: ligados primeiro; tocar abre o painel do aparelho.
 function renderSummaryDetail() {
   const box = $('#summary-detail');
   const list = summaryOpen ? summaryGroups[summaryOpen] || [] : [];
   box.hidden = !list.length;
   if (!list.length) { box.innerHTML = ''; return; }
-  const sorted = [...list].sort((a, b) => isOn(b.id) - isOn(a.id) || nameOf(a.id).localeCompare(nameOf(b.id), 'pt'));
+  const sorted = [...list].sort((a, b) => (summaryOpen === 'power' ? drawing(b) - drawing(a) : 0) || isOn(b.id) - isOn(a.id) || nameOf(a.id).localeCompare(nameOf(b.id), 'pt'));
   const html = sorted.map((i) => {
     const area = currentRooms.find((r) => r.items.some((x) => x.id === i.id))?.name || '';
     return `<button type="button" class="sd-item ${isOn(i.id) ? 'on' : ''} ${unavailable(i.id) ? 'unavailable' : ''}" data-id="${escapeHtml(i.id)}" style="--glow:${glowOf(i.id)}">
       <i></i><span class="sd-name">${escapeHtml(displayName(i))}${isLocked(i.id) ? ` <span class="sd-lock">${icon('lock')}</span>` : ''}</span>
-      <span class="sd-state">${escapeHtml(stateText(i))}</span><small>${escapeHtml(area)}</small></button>`;
+      <span class="sd-state">${escapeHtml(summaryOpen === 'power' ? (i.domain === 'light' ? fmtEst(drawing(i)) : fmtWatts(drawing(i))) : stateText(i))}</span><small>${escapeHtml(area)}</small></button>`;
   }).join('');
   if (box.innerHTML !== html) box.innerHTML = html;
 }
 
 $('#summary').addEventListener('click', (e) => {
+  const fold = e.target.closest('[data-fold]');
+  if (fold) {
+    const open = fold.dataset.fold === '1';
+    setFold('status', open);
+    if (open) reveal($('#summary')); else if (summaryOpen !== 'power') summaryOpen = null;
+    render();
+    return;
+  }
+  if (e.target.closest('[data-music]')) { navigator.vibrate?.(6); openSheet('music'); return; }
   if (e.target.closest('[data-energy]')) { navigator.vibrate?.(6); openSheet('energy'); return; }
   const b = e.target.closest('[data-group]');
   if (!b) return;
@@ -1228,6 +1269,7 @@ function alertInfo(a) {
 function demoAlerts() {
   if (!DEMO || alertList().length) return;
   const t = Date.now() / 1000;
+  states[QUIET_TV] = { state: 'on', attributes: {} };
   states['automation.maquina_de_lavar_terminou'] = { state: 'on', attributes: { friendly_name: 'Máquina de lavar terminou' } };
   states['automation.maquina_de_lavar_comecou'] = { state: 'on', attributes: { friendly_name: 'Máquina de lavar começou' } };
   states['input_boolean.maquina_de_lavar_a_funcionar'] = { state: 'on', attributes: {}, lc: t - 2700 };
@@ -1373,6 +1415,97 @@ $('#media').addEventListener('click', async (e) => {
   } catch (err) { toast('Não deu: ' + (err?.message || 'sem ligação')); }
   setTimeout(() => { b.disabled = false; }, 700);
 });
+
+/* ---------- televisão (integração VIDAA no Home Assistant) ---------- */
+
+const TV_FEAT = { SET: 4, MUTE: 8, ON: 128, OFF: 256, SOURCE: 2048 };
+const tvIds = () => (registry?.entities || []).filter((e) => ['vidaa', 'hisense_tv'].includes(e.platform) && e.entity_id.startsWith('media_player.') && !e.disabled_by && states[e.entity_id]).map((e) => e.entity_id);
+const tvOn = (id) => !['off', 'standby', 'unavailable', 'unknown'].includes(states[id].state);
+// Com a TV desligada não há cartão: só uma pastilha no resumo, se ela aceitar ser ligada.
+const tvChips = () => tvIds().filter((id) => ['off', 'standby'].includes(states[id].state) && mediaCan(id, TV_FEAT.ON))
+  .map((id) => `<button type="button" class="chip chip-btn chip-media" data-tv-on="${id}" aria-label="Ligar ${escapeHtml(nameOf(id))}">${icon('film')}<span>Ligar a TV</span></button>`);
+// Fontes favoritas (no servidor, valem em todos os aparelhos). Até ele escolher, estas.
+const TV_FAVS = ['YouTube', 'Plex', 'HDMI 1', 'HDMI 2', 'HDMI 3'];
+const srcKey = (s) => s.toLowerCase().replace(/\s+/g, '');
+const tvFavs = (list) => (extras.tvFav || TV_FAVS).map((f) => list.find((s) => srcKey(s) === srcKey(f))).filter(Boolean);
+let tvKey = '', tvVol = {}, tvShown = null;
+function renderTv() {
+  const box = $('#tv');
+  if (dragging) return;
+  const list = tvIds().filter(tvOn);
+  if (tvShown !== !!list.length) { tvShown = !!list.length; renderScenes(); }   // o botão do cinema muda de sítio
+  const key = JSON.stringify(list.map((id) => { const a = states[id].attributes; return [id, folds.tv, extras.cinema, extras.tvFav, a.source, a.source_list, a.is_volume_muted, a.app_name, a.supported_features]; }));
+  if (key !== tvKey) {
+    tvKey = key;
+    box.hidden = !list.length;
+    box.innerHTML = list.map((id) => {
+      const a = states[id].attributes, all = a.source_list || [], favs = tvFavs(all);
+      const sources = a.source && all.includes(a.source) && !favs.includes(a.source) ? [a.source, ...favs] : favs;
+      const btn = (act, ic, label, cls = '') => `<button type="button" class="media-btn ${cls}" data-tv="${act}" aria-label="${label}" title="${label}">${icon(ic)}</button>`;
+      return `<article class="media-card tv-card ${folds.tv ? '' : 'folded'}" data-id="${id}">
+        <div class="media-main"><span class="media-art">${icon('film')}</span><span class="media-text"><small>${escapeHtml(nameOf(id))}</small><b>${escapeHtml(a.app_name || a.source || 'Ligada')}</b></span></div>
+        <div class="media-ctl">${btn('cinema', 'film', extras.cinema ? 'Sair do cinema' : 'Modo cinema', extras.cinema ? 'ml-btn on' : '')}${mediaCan(id, TV_FEAT.MUTE) ? btn('mute', a.is_volume_muted ? 'muted' : 'volume', a.is_volume_muted ? 'Repor o som' : 'Tirar o som', a.is_volume_muted ? 'ml-btn on' : '') : ''}${mediaCan(id, TV_FEAT.OFF) ? btn('off', 'power', 'Desligar a TV') : ''}${btn('fold', folds.tv ? 'up' : 'down', folds.tv ? 'Recolher o cartão' : 'Expandir o cartão')}</div>
+        ${folds.tv && mediaCan(id, TV_FEAT.SET) ? '<div class="tv-vol"></div>' : ''}
+        ${folds.tv && all.length && mediaCan(id, TV_FEAT.SOURCE) ? `<div class="tv-src">${sources.map((s) => `<button type="button" class="pill ${s === a.source ? 'sel' : ''}" data-source="${escapeHtml(s)}">${escapeHtml(s)}</button>`).join('')}<button type="button" class="pill tv-all" data-tv="sources">Todas</button></div>` : ''}
+      </article>`;
+    }).join('');
+    tvVol = {};
+    for (const card of box.querySelectorAll('.tv-card')) {
+      const slot = $('.tv-vol', card), id = card.dataset.id;
+      if (!slot) continue;
+      tvVol[id] = rangeControl('Volume', 'volume', 0, 100, (v) => `${v} %`, (v) => ha.service('media_player', 'volume_set', id, { volume_level: v / 100 }).catch(() => toast('Não foi possível mudar o volume')));
+      slot.appendChild(tvVol[id].wrap);
+    }
+  }
+  for (const [id, c] of Object.entries(tvVol)) if (typeof states[id]?.attributes.volume_level === 'number') c.set(Math.round(states[id].attributes.volume_level * 100));
+}
+async function tvDo(id, service, data) {
+  navigator.vibrate?.(8);
+  try { await ha.service('media_player', service, id, data); } catch (err) { toast('Não deu: ' + (err?.message || 'sem ligação')); }
+}
+$('#tv').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-tv], [data-source]');
+  if (!b) return;
+  const id = b.closest('.tv-card').dataset.id;
+  if (b.dataset.tv === 'cinema') { toggleCinema(); return; }
+  if (b.dataset.tv === 'fold') { setFold('tv', !folds.tv); renderTv(); return; }
+  if (b.dataset.tv === 'sources') { openSources(id); return; }
+  if (b.dataset.source) tvDo(id, 'select_source', { source: b.dataset.source });
+  else if (b.dataset.tv === 'mute') tvDo(id, 'volume_mute', { is_volume_muted: !states[id].attributes.is_volume_muted });
+  else tvDo(id, 'turn_off');
+});
+$('#summary').addEventListener('click', (e) => { const b = e.target.closest('[data-tv-on]'); if (b) tvDo(b.dataset.tvOn, 'turn_on'); });
+// Todas as fontes: tocar no nome abre-a na TV, a estrela põe ou tira dos favoritos.
+function openSources(id) {
+  const list = states[id].attributes.source_list || [], favs = tvFavs(list);
+  const dlg = document.createElement('dialog');
+  dlg.className = 'where sources';
+  dlg.setAttribute('aria-label', 'Fontes da televisão');
+  dlg.innerHTML = `<div class="src-head"><b>Fontes da TV</b><small>A estrela põe a fonte no cartão</small></div>
+    <div class="src-list">${[...favs, ...list.filter((s) => !favs.includes(s))].map((s) => `<div class="src-row ${s === states[id].attributes.source ? 'now' : ''}"><button type="button" class="src-go" data-go="${escapeHtml(s)}">${escapeHtml(s)}</button><button type="button" class="src-star" data-star="${escapeHtml(s)}" aria-pressed="${favs.includes(s)}" aria-label="Favorita: ${escapeHtml(s)}">${icon('star')}</button></div>`).join('')}</div>
+    <button type="button" class="where-no" data-close>Fechar</button>`;
+  document.body.appendChild(dlg);
+  dlg.addEventListener('keydown', (e) => e.stopPropagation());
+  dlg.addEventListener('close', () => dlg.remove());
+  dlg.addEventListener('click', async (e) => {
+    const b = e.target.closest('button');
+    if (e.target === dlg || b?.hasAttribute('data-close')) { dlg.close(); return; }
+    if (b?.dataset.go) { tvDo(id, 'select_source', { source: b.dataset.go }); dlg.close(); return; }
+    if (!b?.dataset.star) return;
+    navigator.vibrate?.(6);
+    const s = b.dataset.star, on = b.getAttribute('aria-pressed') === 'true';
+    b.setAttribute('aria-pressed', !on);
+    // Favoritas que a TV não anuncia agora (uma app que saiu da lista) não se perdem.
+    const now = (extras.tvFav || TV_FAVS).filter((f) => srcKey(f) !== srcKey(s));
+    try { await api('POST', '/tv-favorites', { sources: on ? now : [...now, s] }); }
+    catch (err) { b.setAttribute('aria-pressed', on); toast('Não deu: ' + (err?.message || 'sem ligação')); }
+  });
+  dlg.showModal();
+}
+function demoTv() {
+  registry.entities.push({ entity_id: 'media_player.demo_tv', platform: 'vidaa', device_id: 'demo_tv' });
+  states['media_player.demo_tv'] = { state: 'on', attributes: { friendly_name: 'TV da sala', volume_level: 0.22, is_volume_muted: false, supported_features: 2444, source: 'Plex', source_list: ['AV', 'HDMI1', 'HDMI2', 'HDMI3', 'TV', 'APP STORE', 'AccuWeather', 'Amazon Music', 'E-Manual', 'HBO Max', 'Kids', 'Plex', 'Pluto TV – TV Ao vivo e Filmes', 'TV Browser', 'YouTube'] } };
+}
 
 let musicTarget = null;          // Echo escolhido na folha
 let musicQuery = '', musicResults = null, musicSeq = 0, musicTitle;
@@ -1924,6 +2057,7 @@ async function renderEnergy() {
   }).join('') + (rowsTop.length > LIMIT ? `<button type="button" class="en-more" data-more>${energyView.allDevs ? 'Mostrar menos' : `Ver todos (${rowsTop.length})`}</button>` : '');
 }
 
+const QUIET_TV = 'input_boolean.avisos_discretos_com_a_tv_ligada';
 function buildAlerts() {
   demoAlerts();
   $('#sheet-body').innerHTML = `<div class="alerts"></div>`;
@@ -1938,7 +2072,8 @@ function renderAlerts() {
   const s = rain?.settings;
   const dnd = Object.entries(states).filter(([id, st]) => /^switch\..*nao_perturbe$/.test(id) && st.state === 'on')
     .map(([id]) => nameOf(id).replace(/\s*n[ãa]o perturbe\s*/i, '').trim());
-  const key = JSON.stringify([list.map((a) => [a.id, states[a.id].state, a.start && states[a.start].state, a.flag && states[a.flag].state, a.flag && states[a.flag].lc]), s?.enabled, s?.announce, dnd]);
+  const quiet = states[QUIET_TV], muted = quiet?.state === 'on';
+  const key = JSON.stringify([extras.plex, extras.cinemaAuto, quiet?.state, list.map((a) => [a.id, states[a.id].state, a.start && states[a.start].state, a.flag && states[a.flag].state, a.flag && states[a.flag].lc]), s?.enabled, s?.announce, dnd]);
   if (sheetControls.alertsKey === key) return;
   sheetControls.alertsKey = key;
   const since = (lc) => (lc ? new Date(lc * 1000).toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }) : '');
@@ -1957,6 +2092,16 @@ function renderAlerts() {
       <span class="extra-text"><b>Chuva<i class="alert-color" style="--c:rgb(255,0,0)" title="Cor das luzes"></i></b><small>${s ? (s.enabled ? `Fecha os estores${s.announce ? ', avisa pela Alexa' : ''} e acende o hall a vermelho. <button type="button" class="inline-link" id="alerts-rain-more">Mais opções</button>` : 'Desligado: não fecha os estores.') : 'A carregar…'}</small></span>
       <button class="switch ${s?.enabled ? 'on' : ''}" type="button" role="switch" aria-checked="${!!s?.enabled}" aria-label="Chuva" id="alerts-rain" ${s ? '' : 'disabled'}><i></i></button>
     </div>`);
+  if (quiet) rows.push(`<div class="extra-row alert-row ${muted ? 'on' : ''}">
+      <span class="extra-icon">${icon('film')}</span>
+      <span class="extra-text"><b>Avisos discretos com a TV ligada</b><small>${muted ? 'A Alexa não fala enquanto a TV está ligada. Ficam as luzes do hall e a notificação.' : 'Desligado: a Alexa fala mesmo com a TV ligada.'}</small></span>
+      <button class="switch ${muted ? 'on' : ''}" type="button" role="switch" aria-checked="${muted}" aria-label="Avisos discretos com a TV ligada" id="alerts-quiet"><i></i></button>
+    </div>`);
+  if (extras.plex) rows.push(`<div class="extra-row alert-row ${extras.cinemaAuto ? 'on' : ''}">
+      <span class="extra-icon">${icon('film')}</span>
+      <span class="extra-text"><b>Cinema automático com o Plex</b><small>${extras.cinemaAuto ? 'Escurece a sala quando um filme começa, acende de leve na pausa e repõe no fim.' : 'Desligado: só pelo botão Modo cinema.'}</small></span>
+      <button class="switch ${extras.cinemaAuto ? 'on' : ''}" type="button" role="switch" aria-checked="${extras.cinemaAuto}" aria-label="Cinema automático com o Plex" id="cinema-auto"><i></i></button>
+    </div>`);
   box.innerHTML = `
     ${rows.join('')}
     ${dnd.length ? `<p class="note warn-text">${icon('bellOff')} Não perturbe ligado em ${escapeHtml(dnd.join(', '))}: a Alexa pode não falar (as luzes acendem na mesma).</p>` : ''}
@@ -1971,6 +2116,14 @@ function renderAlerts() {
       if (on && a.flag && states[a.flag].state === 'on') await ha.service('input_boolean', 'turn_off', a.flag);
       toast(`${a.name}: aviso ${on ? 'desligado' : 'ligado'}`);
     } catch (e) { b.classList.toggle('on', on); toast('Não deu: ' + e.message); }
+  });
+  $('#cinema-auto', box)?.addEventListener('click', async () => {
+    navigator.vibrate?.(8);
+    try { await api('POST', '/cinema', { auto: !extras.cinemaAuto }); renderAlerts(); } catch (e) { toast('Não deu: ' + e.message); }
+  });
+  $('#alerts-quiet', box)?.addEventListener('click', async () => {
+    navigator.vibrate?.(8);
+    try { await ha.service('input_boolean', muted ? 'turn_off' : 'turn_on', QUIET_TV); } catch (e) { toast('Não deu: ' + e.message); }
   });
   $('#alerts-rain', box)?.addEventListener('click', async () => {
     navigator.vibrate?.(8);
@@ -2034,30 +2187,54 @@ function sceneRun(domain, service, ids) {
   if (skipped) toast(`${skipped} ${skipped === 1 ? 'aparelho bloqueado ficou' : 'aparelhos bloqueados ficaram'} como estava${skipped === 1 ? '' : 'm'}`);
   return free.length ? ha.service(domain, service, free) : null;
 }
+// Sala às escuras: o servidor guarda como estava e repõe à saída.
+async function toggleCinema() {
+  navigator.vibrate?.(8);
+  const on = !extras.cinema;
+  try { await api('POST', '/cinema', { on }); toast(on ? 'Modo cinema: luzes apagadas e estore a fechar' : 'Sala como estava'); }
+  catch (err) { toast('Não deu: ' + (err?.message || 'sem ligação')); }
+}
 function renderScenes() {
   const list = [
     { key: 'on', icon: 'bulb', label: 'Acender luzes', run: () => lightsService(scenes.lights, 'turn_on') },
     { key: 'off', icon: 'moonOff', label: 'Apagar luzes', run: () => lightsService(scenes.lights, 'turn_off') },
     { key: 'color', icon: 'palette', label: 'Cor das luzes', run: () => openSheet({ room: ALL }) },
+    // Com a TV ligada o botão do cinema está no cartão dela.
+    ...(tvIds().some(tvOn) ? [] : [{ key: 'cinema', icon: 'film', label: extras.cinema ? 'Sair do cinema' : 'Modo cinema', on: extras.cinema, run: toggleCinema }]),
     { key: 'open', icon: 'sunrise', label: 'Abrir estores', run: () => sceneRun('cover', 'open_cover', scenes.covers) },
     { key: 'close', icon: 'sunset', label: 'Fechar estores', run: () => sceneRun('cover', 'close_cover', scenes.covers) },
-    ...(mediaPlayers().length ? [{ key: 'music', icon: 'music', label: 'Música', run: () => openSheet('music') }] : []),
     { key: 'alerts', icon: 'bell', label: 'Alertas', run: () => openSheet('alerts') },
   ];
   const el = $('#scenes');
   el.innerHTML = '';
+  const fold = (open, html, cls, label) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'scene ' + cls;
+    b.innerHTML = html;
+    b.setAttribute('aria-expanded', !open);
+    if (label) b.setAttribute('aria-label', label);
+    b.addEventListener('click', () => { setFold('scenes', open); if (open) reveal(el); renderScenes(); });
+    return b;
+  };
+  if (!folds.scenes) { el.appendChild(fold(true, `${icon('sliders')}<span>Atalhos</span>${icon('right')}`, 'fold-pill')); return; }
+  const wrap = document.createElement('div');
+  wrap.className = 'fold-in';
+  el.appendChild(wrap);
   for (const sc of list) {
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = 'scene';
+    b.className = 'scene' + (sc.on ? ' on' : '');
+    if ('on' in sc) b.setAttribute('aria-pressed', sc.on);
     b.innerHTML = `${icon(sc.icon)}<span>${sc.label}</span>`;
     b.addEventListener('click', async () => {
       b.classList.add('busy');
       try { await sc.run(); } catch { toast('Não foi possível falar com a casa'); }
       setTimeout(() => b.classList.remove('busy'), 600);
     });
-    el.appendChild(b);
+    wrap.appendChild(b);
   }
+  wrap.appendChild(fold(false, icon('left'), 'fold-close', 'Recolher os atalhos'));
 }
 
 /* ---------- painel de detalhe ---------- */
@@ -2577,7 +2754,7 @@ async function start() {
     for (const k of Object.keys(states)) delete states[k];
     structureKey = '';
     await ha.subscribe({ type: 'subscribe_entities' }, (ev) => { applyDiff(ev); scheduleRender(); });
-    if (DEMO) demoMedia();
+    if (DEMO) { demoMedia(); demoTv(); }
     refreshExtras();
     refreshEnergy();
     refreshRain();

@@ -51,6 +51,16 @@ Com uma música a tocar, em pausa ou na fila, tocar noutra pergunta se é para t
 
 **Luzes com a música** (`music_lights.py`): um interruptor na folha Música e no cartão. Enquanto a Alexa toca, as luzes escolhidas passam devagar pelas cores da capa e as luminárias Govee H6076 reagem ao som com o microfone delas (pela rede local, com o Controlo LAN ligado na app Govee; os comandos não são oficiais, ver [ha-govee-lan-music](https://github.com/mikefdy/ha-govee-lan-music)). No fim, as luzes voltam ao que estavam. Mudar uma luz à mão tira-a da música até à próxima vez.
 
+## Modo cinema
+
+`cinema.py`: apaga as luzes da sala e fecha o estore; ao sair, repõe luzes, cores e posição. À noite o estore fica fechado e, com chuva, quem o reabre é a automação da chuva. Procura a área "Sala de Estar" (ou "Sala") do Home Assistant; aparelhos bloqueados ficam de fora.
+
+Automático com o Plex: com a integração oficial do Plex no Home Assistant, liga quando um vídeo começa na TV, acende de leve na pausa e repõe a sala 30 s depois do fim. `binary_sensor.tv_ligada`, se existir, evita que um vídeo no telemóvel conte.
+
+Com a integração [VIDAA Smart TV](https://github.com/stevene1919/vidaa) aparece um cartão da televisão, que se recolhe: cinema, som, volume e fontes favoritas ("Todas" mostra o resto e escolhe as favoritas, guardadas no servidor).
+
+Com `binary_sensor.avisos_em_silencio` ligado no Home Assistant, os avisos não são falados pela Alexa.
+
 ## Chuva
 
 - Por baixo da saudação, uma frase com a chuva das próximas horas ("Chuva leve até às 17h", "Sem chuva nas próximas 12 horas"). Tocar nela, ou no tempo, abre a folha **Tempo**.

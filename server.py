@@ -163,7 +163,8 @@ def load_state() -> dict:
         log.error("estado.json ilegível (%s); a começar vazio", exc)
     return {**{k: list(data.get(k) or []) for k in ("locks", "timers", "as_lights", "critical")},
             **{k: dict(data.get(k) or {}) for k in ("rain", "rain_event", "music_lights", "music_lights_later")},
-            "music_lights_session": data.get("music_lights_session")}
+            "music_lights_session": data.get("music_lights_session"), "tv_favorites": data.get("tv_favorites"),
+            "cinema": data.get("cinema"), "cinema_auto": bool(data.get("cinema_auto", True))}
 
 
 UNLOCK_WORD = "desbloquear"  # equipamento crítico só se desbloqueia com esta palavra
@@ -200,7 +201,8 @@ async def require_auth(request: web.Request) -> None:
 def public_state(app: web.Application) -> dict:
     st = app["state"]
     return {"locks": st["locks"], "timers": sorted(st["timers"], key=lambda t: t["due"]),
-            "as_lights": st["as_lights"], "critical": st["critical"], "music_lights": app["music_lights"].public(),
+            "as_lights": st["as_lights"], "critical": st["critical"], "music_lights": app["music_lights"].public(), "cinema": app["cinema"].public(),
+            "tv_favorites": st.get("tv_favorites"),
             "music": app["music"].public(), "now": time.time()}
 
 
@@ -388,6 +390,11 @@ async def on_startup(app: web.Application) -> None:
     app["music"] = Music(app["api"], HA_URL, ha_token, DATA / "musica.json")
     app["music_task"] = asyncio.create_task(app["music"].run())
 
+    # Modo cinema (sala às escuras).
+    from cinema import Cinema
+    app["cinema"] = Cinema(app, HA_URL, ha_token, save_state)
+    app["cinema_task"] = asyncio.create_task(app["cinema"].run())
+
     # Luzes com a música, e a cor real das lâmpadas AiDot.
     from music_lights import MusicLights
     app["music_lights"] = MusicLights(app, HA_URL, ha_token, save_state)
@@ -535,6 +542,34 @@ async def api_music_lights_release(request: web.Request) -> web.Response:
     return web.json_response(public_state(request.app))
 
 
+async def api_cinema(request: web.Request) -> web.Response:
+    """Liga ou desliga o modo cinema {on}, ou o automático com o Plex {auto}."""
+    await require_auth(request)
+    body = await request.json()
+    try:
+        if "auto" in body:
+            request.app["cinema"].set_auto(bool(body["auto"]))
+        if "on" in body:
+            await request.app["cinema"].set(bool(body["on"]))
+    except ValueError as exc:
+        raise web.HTTPConflict(text=str(exc))
+    except Exception as exc:
+        log.warning("Modo cinema: %s", exc)
+        raise web.HTTPBadGateway(text="O Home Assistant não aceitou o pedido")
+    return web.json_response(public_state(request.app))
+
+
+async def api_tv_favorites(request: web.Request) -> web.Response:
+    """Fontes favoritas da televisão. Corpo: {sources: [nome, ...]}."""
+    await require_auth(request)
+    sources = (await request.json()).get("sources")
+    if not isinstance(sources, list) or len(sources) > 60 or not all(isinstance(s, str) and 0 < len(s) <= 80 for s in sources):
+        raise web.HTTPBadRequest(text="sources: lista de nomes")
+    request.app["state"]["tv_favorites"] = list(dict.fromkeys(sources))
+    save_state(request.app["state"])
+    return web.json_response(public_state(request.app))
+
+
 async def on_cleanup(app: web.Application) -> None:
     app["timer_task"].cancel()
     app["tapo_task"].cancel()
@@ -542,6 +577,7 @@ async def on_cleanup(app: web.Application) -> None:
     app["lights_task"].cancel()
     app["music_task"].cancel()
     app["music_lights_task"].cancel()
+    app["cinema_task"].cancel()
     await app["api"].close()
     await app["session"].close()
 
@@ -572,6 +608,8 @@ def make_app() -> web.Application:
     app.router.add_post("/_casa/api/music/{action:play|add|next|remove|move|clear}", api_music_do)
     app.router.add_post("/_casa/api/rain-settings", api_rain_settings)
     app.router.add_post("/_casa/api/timers", api_timer_add)
+    app.router.add_post("/_casa/api/cinema", api_cinema)
+    app.router.add_post("/_casa/api/tv-favorites", api_tv_favorites)
     app.router.add_post("/_casa/api/music-lights", api_music_lights)
     app.router.add_post("/_casa/api/music-lights/release", api_music_lights_release)
     app.router.add_delete("/_casa/api/timers/{tid}", api_timer_delete)

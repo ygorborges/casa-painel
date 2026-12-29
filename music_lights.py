@@ -18,7 +18,7 @@ import logging
 import socket
 import time
 
-from aiohttp import ClientTimeout
+from aiohttp import ClientTimeout, WSMsgType
 
 log = logging.getLogger("casa.luzes")
 
@@ -286,6 +286,12 @@ class MusicLights:
                 log.info("Luzes com a música: %s ficou como a puseram", e)
         self._save()
 
+    def take(self, entity: str) -> dict | None:
+        """O modo cinema fica com a luz: devolve como estava antes da música."""
+        saved = self.session["saved"].pop(entity, None) if self.session else None
+        self.sent.pop(entity, None)
+        return saved
+
     # ----- Home Assistant -----
 
     def _headers(self) -> dict:
@@ -370,11 +376,11 @@ class MusicLights:
                     self.later[e] = look_of(saved)
             self.session["saved"].pop(e, None)
             self.sent.pop(e, None)
-        await self._idle()
+        await self.idle()
         await asyncio.gather(*(one(e) for e in entities))
         self._save()
 
-    async def _idle(self) -> None:
+    async def idle(self) -> None:
         """Espera pelos passos em curso, para nenhum chegar depois da reposição."""
         busy = [t for t in self.sending.values() if not t.done()]
         if busy:
@@ -430,7 +436,8 @@ class MusicLights:
             return
         await self._later_tick(states)
 
-        wanted = [e for e in c["lights"] if e not in self.app["state"].get("locks", [])] if c["enabled"] else []
+        wanted = [e for e in c["lights"] if e not in self.app["state"].get("locks", [])
+                  and not self.app["cinema"].holds(e)] if c["enabled"] else []
         if not self.session:
             if not wanted or not player:
                 return
@@ -539,7 +546,45 @@ class MusicLights:
             if isinstance(res, Exception):
                 log.warning("Luzes com a música: %s", res or type(res).__name__)
 
+    async def _watch(self) -> None:
+        """Ouve o HA em direto: uma luz apagada à mão deixa logo de receber cores. Só com a leitura de
+        1 em 1 s, um passo de cor a meio de uma passagem voltava a acendê-la."""
+        while True:
+            ids = list(self.conf["lights"])
+            if not self.session or not ids:
+                await asyncio.sleep(0.5)
+                continue
+            try:
+                async with self.app["api"].ws_connect(self.ha_url.replace("http", "ws", 1) + "/api/websocket",
+                                                      heartbeat=30, max_msg_size=0) as ws:
+                    await ws.receive_json(timeout=15)
+                    await ws.send_json({"type": "auth", "access_token": self.ha_token()})
+                    await ws.receive_json(timeout=15)
+                    await ws.send_json({"id": 1, "type": "subscribe_entities", "entity_ids": ids})
+                    while self.session and ids == self.conf["lights"]:
+                        try:
+                            msg = await ws.receive(timeout=2)
+                        except asyncio.TimeoutError:
+                            continue
+                        if msg.type != WSMsgType.TEXT:
+                            raise RuntimeError("a ligação fechou")
+                        for e, diff in (json.loads(msg.data).get("event", {}).get("c") or {}).items():
+                            if (diff.get("+") or {}).get("s") == "off" and e in self.session["saved"]:
+                                self.odd[e] = 1          # _step espera; o tick decide a seguir
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.info("Luzes com a música: sem estados em direto (%s)", exc or type(exc).__name__)
+                await asyncio.sleep(3)
+
     async def run(self) -> None:
+        watch = asyncio.create_task(self._watch())
+        try:
+            await self._loop()
+        finally:
+            watch.cancel()
+
+    async def _loop(self) -> None:
         checked = 0.0
         while True:
             try:
