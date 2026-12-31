@@ -1,4 +1,4 @@
-"""Música na Alexa: busca, ranking das mais pedidas e fila.
+"""Música na Alexa e na TV: busca, ranking das mais pedidas e fila.
 
 - Busca: catálogo público do Deezer (sem conta nem chave), só para o título, o artista e a capa.
 - Pedidos: quem toca é a Alexa, no serviço de música predefinido da conta, com um comando de texto.
@@ -7,6 +7,7 @@
   "Evento de voz" do Echo.
 - Fila: a integração não dá acesso à fila da Alexa, por isso vive aqui. O servidor segue a posição
   da música e pede a seguinte um pouco antes de a atual acabar.
+- TV: entra como mais um leitor (`attach`); quem fala com ela é o tv_youtube.py.
 
 Só saem para o Deezer o texto pesquisado e o título e artista das músicas pedidas (para a capa).
 """
@@ -253,6 +254,7 @@ LEAD_START, LEAD_MIN, LEAD_MAX = 3.0, 0.5, 8.0   # segundos antes do fim a que s
 START_TIMEOUT = 25       # sem começar ao fim disto, o pedido falhou
 IDLE_OFF = 30 * 60       # sem música há mais do que isto, a fila deixa de avançar sozinha
 MAX_QUEUE = 50
+TV_PLATFORMS = ("vidaa", "hisense_tv")
 HISTORY_DAYS = 10        # o que o Home Assistant guarda por defeito
 
 
@@ -274,6 +276,8 @@ class Music:
         self.players: dict[str, Player] = {}
         self.devices: dict[str, str] = {}        # media_player -> device_id
         self.voice_of: dict[str, str] = {}       # evento de voz -> media_player
+        self.remotes: dict[str, object] = {}     # leitores que não são da Alexa (a TV)
+        self.tv = ""                             # media_player da TV no Home Assistant
         self.inflight: dict[str, dict] = {}      # pedido da fila à espera de começar a tocar
         self.start_now: set[str] = set()
         self.wait_until: dict[str, float] = {}
@@ -285,7 +289,7 @@ class Music:
     # ----- ficheiro -----
 
     def _load(self) -> dict:
-        base = {"songs": {}, "requests": [], "queues": {}, "lead": LEAD_START, "imported": False}
+        base = {"songs": {}, "requests": [], "queues": {}, "lead": LEAD_START, "leads": {}, "imported": False}
         try:
             return {**base, **json.loads(self.path.read_text(encoding="utf-8"))}
         except FileNotFoundError:
@@ -348,7 +352,22 @@ class Music:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
-    # ----- pedidos à Alexa -----
+    # ----- pedidos -----
+
+    def attach(self, entity: str, remote) -> None:
+        """Junta um leitor que não é da Alexa: precisa de send(), check_queue() e on_tv()."""
+        self.players[entity], self.remotes[entity] = Player(self.record), remote
+
+    def on_player(self, entity: str, now: float, state: str, attrs: dict) -> None:
+        track = self.players[entity].on_state(now, state, attrs)
+        if track:
+            self._started(entity, track, now)
+
+    async def _send(self, entity: str, song: dict | None, text: str = "") -> None:
+        if entity in self.remotes:
+            await self.remotes[entity].send(song, text)
+        else:
+            await self.send_text(entity, spoken(song) if song else f"toca {text}")
 
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.token() or ''}"}
@@ -370,15 +389,21 @@ class Music:
         """Toca já. Uma música do catálogo, ou texto livre ("toca …": artistas, álbuns, playlists)."""
         if song:
             self.players[entity].ask(time.time(), song, "painel")
-        await self.send_text(entity, spoken(song) if song else f"toca {text}")
+        await self._send(entity, song, text)
 
     # ----- fila -----
+
+    def lead(self, entity: str) -> float:
+        remote = self.remotes.get(entity)
+        return self.data["leads"].get(entity, remote.lead) if remote else self.data["lead"]
 
     def queue(self, entity: str) -> dict:
         return self.data["queues"].setdefault(entity, {"items": [], "active": False})
 
     def add(self, entity: str, song: dict, top: bool = False) -> dict:
         q = self.queue(entity)
+        if entity in self.remotes:
+            self.remotes[entity].check_queue()
         if len(q["items"]) >= MAX_QUEUE:
             raise ValueError(f"a fila já tem {MAX_QUEUE} músicas")
         q["items"].insert(0 if top else len(q["items"]), {"id": secrets.token_hex(4), **song})
@@ -432,10 +457,11 @@ class Music:
         self.inflight[entity] = {"item": item, "sent": now, "near_end": left is not None and left <= LEAD_MAX + 1}
         player.ask(now, item, "fila")
         try:
-            await self.send_text(entity, spoken(item))
+            await self._send(entity, item)
         except Exception as exc:
             log.warning("Fila: pedido falhou (%s): %s", item["title"], exc)
-            await self._failed(entity, "O Home Assistant não aceitou o pedido. Volto a tentar daqui a pouco.", 30)
+            await self._failed(entity, str(exc) if isinstance(exc, ValueError) else
+                               "O Home Assistant não aceitou o pedido. Volto a tentar daqui a pouco.", 30)
         return True
 
     async def _failed(self, entity: str, text: str, wait: float) -> None:
@@ -449,7 +475,8 @@ class Music:
         if item["tries"] >= 3:
             item.pop("tries")
             q["active"] = False
-            text = "A fila parou: a Amazon recusou os pedidos. Tenta mais tarde."
+            text = self.remotes[entity].refused if entity in self.remotes else \
+                "A fila parou: a Amazon recusou os pedidos. Tenta mais tarde."
         else:
             self.wait_until[entity] = time.time() + wait
             self.start_now.add(entity)
@@ -471,22 +498,27 @@ class Music:
         if self.notices.get(entity, {}).get("until_start"):
             del self.notices[entity]
         if fl["near_end"]:
-            # Acerta a antecedência com o tempo que a Alexa demora mesmo a responder.
+            # Acerta a antecedência com o tempo que a Alexa (ou a TV) demora mesmo a responder.
             took = min(max(now - fl["sent"], LEAD_MIN), LEAD_MAX)
-            self.data["lead"] = round(0.6 * self.data["lead"] + 0.4 * took, 2)
+            lead = round(0.6 * self.lead(entity) + 0.4 * took, 2)
+            if entity in self.remotes:
+                self.data["leads"][entity] = lead
+            else:
+                self.data["lead"] = lead
         self.save()
 
     async def _tick(self, entity: str) -> None:
         now, player, q = time.time(), self.players[entity], self.queue(entity)
         fl = self.inflight.get(entity)
         if fl:
-            if now - fl["sent"] < START_TIMEOUT:
+            remote, refused = self.remotes.get(entity), None
+            if now - fl["sent"] < (remote.start_timeout if remote else START_TIMEOUT):
                 return
-            refused = None
-            try:
-                refused = await self.refusal(fl["sent"] - 2)
-            except Exception as exc:
-                log.info("Fila: não consegui ler o registo do HA: %s", exc)
+            if not remote:
+                try:
+                    refused = await self.refusal(fl["sent"] - 2)
+                except Exception as exc:
+                    log.info("Fila: não consegui ler o registo do HA: %s", exc)
             if entity not in self.inflight:
                 return
             if refused:
@@ -497,7 +529,8 @@ class Music:
             del self.inflight[entity]
             if not fl.get("other"):
                 log.info("Fila: %s não começou a tocar", fl["item"]["title"])
-                self.notices[entity] = {"t": now, "text": f"A Alexa não encontrou “{fl['item']['title']}”; passei à frente."}
+                self.notices[entity] = {"t": now, "text": f"A TV não começou “{fl['item']['title']}”; passei à frente." if remote else
+                                        f"A Alexa não encontrou “{fl['item']['title']}”; passei à frente."}
             if not player.busy(now):
                 self.start_now.add(entity)
             return
@@ -513,7 +546,7 @@ class Music:
             return
         if player.state == "playing":
             left = player.remaining(now)
-            if left is not None and left <= self.data["lead"]:
+            if left is not None and left <= self.lead(entity):
                 await self.play_from_queue(entity)
         elif player.state != "paused" and player.ended_at and 1 <= now - player.ended_at < 120:
             await self.play_from_queue(entity)      # acabou sem dar tempo de pedir antes do fim
@@ -579,12 +612,14 @@ class Music:
                              if e.get("translation_key") == "voice_event" and e.get("device_id") in by_device}
             for entity in self.devices:
                 self.players.setdefault(entity, Player(self.record))
-            if not self.devices:
-                await asyncio.sleep(300)     # sem Echo: volta a ver mais tarde
+            self.tv = next((e["entity_id"] for e in reg if self.remotes and e.get("platform") in TV_PLATFORMS
+                            and e["entity_id"].startswith("media_player.") and not e.get("disabled_by")), "")
+            if not self.devices and not self.tv:
+                await asyncio.sleep(300)     # sem Echo nem TV: volta a ver mais tarde
                 return
-            if not self.data["imported"]:
+            if self.devices and not self.data["imported"]:
                 await self._import_history()
-            await ws.send_json({"id": 2, "type": "subscribe_entities", "entity_ids": [*self.devices, *self.voice_of]})
+            await ws.send_json({"id": 2, "type": "subscribe_entities", "entity_ids": [*self.devices, *self.voice_of, *filter(None, [self.tv])]})
             states: dict[str, dict] = {}
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
@@ -600,6 +635,8 @@ class Music:
             states[entity] = {"s": s.get("s"), "a": dict(s.get("a") or {})}
             if entity in self.players:
                 self.players[entity].on_state(now, states[entity]["s"], states[entity]["a"], live=False)
+            elif entity == self.tv:
+                self._on_tv(states[entity])
         for entity, diff in (ev.get("c") or {}).items():
             cur = states.get(entity)
             if not cur:
@@ -610,11 +647,15 @@ class Music:
             for k in (diff.get("-") or {}).get("a") or []:
                 cur["a"].pop(k, None)
             if entity in self.players:
-                track = self.players[entity].on_state(now, cur["s"], cur["a"])
-                if track:
-                    self._started(entity, track, now)
+                self.on_player(entity, now, cur["s"], cur["a"])
+            elif entity == self.tv:
+                self._on_tv(cur)
             elif entity in self.voice_of and "s" in plus:
                 self._on_voice(self.voice_of[entity], now, cur["a"])
+
+    def _on_tv(self, st: dict) -> None:
+        for remote in self.remotes.values():
+            remote.on_tv(self.tv, st["s"], dict(st["a"]))
 
     def _on_voice(self, entity: str, now: float, a: dict) -> None:
         self.players[entity].on_voice(now, a)

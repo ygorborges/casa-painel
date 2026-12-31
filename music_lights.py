@@ -20,6 +20,8 @@ import time
 
 from aiohttp import ClientTimeout, WSMsgType
 
+from tv_youtube import ENTITY as TV_ENTITY
+
 log = logging.getLogger("casa.luzes")
 
 FLASH_SCRIPT = "script.piscar_luzes_aviso"
@@ -300,7 +302,11 @@ class MusicLights:
     async def _states(self) -> dict:
         async with self.app["api"].get(self.ha_url + "/api/states", headers=self._headers()) as r:
             r.raise_for_status()
-            return {s["entity_id"]: s for s in await r.json()}
+            states = {s["entity_id"]: s for s in await r.json()}
+        tv = self.app.get("tv")
+        if tv and tv.attrs.get("music"):          # na TV, só com música: um vídeo qualquer não mexe nas luzes
+            states[TV_ENTITY] = {"entity_id": TV_ENTITY, "state": tv.state, "attributes": tv.attrs}
+        return states
 
     async def _light(self, service: str, entities, **data) -> None:
         async with self.app["api"].post(f"{self.ha_url}/api/services/light/{service}", headers=self._headers(),

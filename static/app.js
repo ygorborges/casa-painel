@@ -1284,13 +1284,15 @@ function demoAlerts() {
   states['input_boolean.boiler_a_funcionar'] = { state: 'on', attributes: {}, lc: t - 1800 };
 }
 
-/* ---------- música na Alexa (cartão "a tocar" e folha de busca) ---------- */
+/* ---------- música na Alexa e na TV (cartão "a tocar" e folha de busca) ---------- */
 
 const MEDIA_FEAT = { PAUSE: 1, VOLUME: 4, PREV: 16, NEXT: 32 };
 const PAUSED_MS = 10 * 60_000;   // em pausa, o cartão fica mais 10 min (para poder retomar)
 const haNow = () => Date.now() + extras.offset;
-const mediaPlayers = () => (registry?.entities || [])
-  .filter((e) => e.platform === 'alexa_devices' && e.entity_id.startsWith('media_player.') && !e.disabled_by && states[e.entity_id]);
+// A Alexa que vem dentro da TV VIDAA também aparece no HA, mas recusa os serviços de música: fica de fora.
+const mediaPlayers = () => [...(registry?.entities || [])
+  .filter((e) => e.platform === 'alexa_devices' && e.entity_id.startsWith('media_player.') && !e.disabled_by && states[e.entity_id]
+    && registry.devices.get(e.device_id)?.manufacturer !== 'VIDAA'), ...(states[TVM] ? [{ entity_id: TVM }] : [])];
 const mediaCan = (id, f) => ((states[id]?.attributes.supported_features || 0) & f) > 0;
 
 function mediaActive(id) {
@@ -1345,7 +1347,7 @@ function renderMedia() {
   if (!list.length && !box.hidden && shown.some(mediaBetween)) return;
   const key = JSON.stringify(list.map((id) => {
     const { state, attributes: a } = states[id];
-    return [id, state, a.media_title, a.media_artist, a.media_album_name, a.entity_picture, a.supported_features, a.media_duration, musicQueue(id), ml.enabled];
+    return [id, state, a.ad, a.media_title, a.media_artist, a.media_album_name, a.entity_picture, a.supported_features, a.media_duration, musicQueue(id), ml.enabled];
   }));
   if (key !== mediaKey) {
     mediaKey = key;
@@ -1359,7 +1361,7 @@ function renderMedia() {
         ${art ? `<img class="media-bg" src="${art}" alt="">` : ''}
         <button type="button" class="media-main" data-act="open" aria-label="Abrir música">
           <span class="media-art">${icon('music')}${art ? `<img src="${art}" alt="">` : ''}</span>
-          <span class="media-text"><small>${escapeHtml(nameOf(id))}${playing ? '' : ' · em pausa'}</small><b>${escapeHtml(a.media_title)}</b><span>${escapeHtml([a.media_artist, a.media_album_name].filter(Boolean).join(' · '))}</span></span>
+          <span class="media-text"><small>${escapeHtml(nameOf(id))}${a.ad ? ' · anúncio' : playing ? '' : ' · em pausa'}</small><b>${escapeHtml(a.media_title)}</b><span>${escapeHtml([a.media_artist, a.media_album_name].filter(Boolean).join(' · '))}</span></span>
         </button>
         <button type="button" class="media-x" data-act="hide" aria-label="Esconder o cartão" title="Esconder (a música continua)">${icon('close')}</button>
         <div class="media-ctl">
@@ -1411,7 +1413,7 @@ $('#media').addEventListener('click', async (e) => {
   b.disabled = true;
   try {
     if (b.dataset.act === 'next' && musicQueue(id).items.length) await queueNext(id);
-    else await ha.service('media_player', MEDIA_SERVICE[b.dataset.act], id);
+    else await playerDo(id, b.dataset.act);
   } catch (err) { toast('Não deu: ' + (err?.message || 'sem ligação')); }
   setTimeout(() => { b.disabled = false; }, 700);
 });
@@ -1431,6 +1433,7 @@ const tvFavs = (list) => (extras.tvFav || TV_FAVS).map((f) => list.find((s) => s
 let tvKey = '', tvVol = {}, tvShown = null;
 function renderTv() {
   const box = $('#tv');
+  syncTvm();
   if (dragging) return;
   const list = tvIds().filter(tvOn);
   if (tvShown !== !!list.length) { tvShown = !!list.length; renderScenes(); }   // o botão do cinema muda de sítio
@@ -1445,6 +1448,7 @@ function renderTv() {
       return `<article class="media-card tv-card ${folds.tv ? '' : 'folded'}" data-id="${id}">
         <div class="media-main"><span class="media-art">${icon('film')}</span><span class="media-text"><small>${escapeHtml(nameOf(id))}</small><b>${escapeHtml(a.app_name || a.source || 'Ligada')}</b></span></div>
         <div class="media-ctl">${btn('cinema', 'film', extras.cinema ? 'Sair do cinema' : 'Modo cinema', extras.cinema ? 'ml-btn on' : '')}${mediaCan(id, TV_FEAT.MUTE) ? btn('mute', a.is_volume_muted ? 'muted' : 'volume', a.is_volume_muted ? 'Repor o som' : 'Tirar o som', a.is_volume_muted ? 'ml-btn on' : '') : ''}${mediaCan(id, TV_FEAT.OFF) ? btn('off', 'power', 'Desligar a TV') : ''}${btn('fold', folds.tv ? 'up' : 'down', folds.tv ? 'Recolher o cartão' : 'Expandir o cartão')}</div>
+        <div class="tv-src"><button type="button" class="pill" data-tv="music">${icon('music')}Pedir música na TV</button></div>
         ${folds.tv && mediaCan(id, TV_FEAT.SET) ? '<div class="tv-vol"></div>' : ''}
         ${folds.tv && all.length && mediaCan(id, TV_FEAT.SOURCE) ? `<div class="tv-src">${sources.map((s) => `<button type="button" class="pill ${s === a.source ? 'sel' : ''}" data-source="${escapeHtml(s)}">${escapeHtml(s)}</button>`).join('')}<button type="button" class="pill tv-all" data-tv="sources">Todas</button></div>` : ''}
       </article>`;
@@ -1467,6 +1471,7 @@ $('#tv').addEventListener('click', (e) => {
   const b = e.target.closest('[data-tv], [data-source]');
   if (!b) return;
   const id = b.closest('.tv-card').dataset.id;
+  if (b.dataset.tv === 'music') { musicTarget = TVM; openSheet('music'); return; }
   if (b.dataset.tv === 'cinema') { toggleCinema(); return; }
   if (b.dataset.tv === 'fold') { setFold('tv', !folds.tv); renderTv(); return; }
   if (b.dataset.tv === 'sources') { openSources(id); return; }
@@ -1475,6 +1480,92 @@ $('#tv').addEventListener('click', (e) => {
   else tvDo(id, 'turn_off');
 });
 $('#summary').addEventListener('click', (e) => { const b = e.target.closest('[data-tv-on]'); if (b) tvDo(b.dataset.tvOn, 'turn_on'); });
+
+/* ---------- música na TV, pela app do YouTube (servidor do painel) ---------- */
+
+// A TV é mais um leitor da folha Música. O estado vem do servidor do painel, que fala com a app da TV.
+const TVM = 'media_player.painel_youtube_tv';
+const tvm = { rev: -1, linked: false, online: false, tv: '', last: null, running: false };
+const tvmTv = () => (states[tvm.tv] ? tvm.tv : tvIds()[0]);
+// Leitor na lista enquanto a TV está ligada; o HA não o conhece, por isso repõe-se a cada desenho.
+function syncTvm() {
+  const id = registry && tvIds().find(tvOn);
+  if (!id) { delete states[TVM]; return; }
+  states[TVM] = tvm.last || { state: 'idle', lc: 0, attributes: { friendly_name: `${nameOf(id)} (YouTube)` } };
+  tvmLoop();
+}
+function applyTvm(d) {
+  const linked = tvm.linked !== d.linked || tvm.online !== d.online;
+  Object.assign(tvm, { rev: d.rev, linked: d.linked, online: d.online, tv: d.tv, last: d.state });
+  if (linked) renderTvmLink();
+  scheduleRender();
+}
+// Fica à espera de novidades (o servidor responde quando algo muda), só com a página à vista.
+async function tvmLoop() {
+  if (tvm.running || DEMO) return;
+  tvm.running = true;
+  try {
+    while (document.visibilityState === 'visible' && states[TVM]) {
+      const stop = new AbortController(), late = setTimeout(() => stop.abort(), 40_000);
+      try {
+        const res = await fetch(`/_casa/api/tv-youtube?rev=${tvm.rev}`, { headers: { Authorization: 'Bearer ' + await accessToken() }, signal: stop.signal });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        applyTvm(await res.json());
+      } catch { tvm.rev = -1; await new Promise((r) => setTimeout(r, 5000)); }
+      clearTimeout(late);
+    }
+  } finally { tvm.running = false; }
+}
+async function tvmDo(action, body = {}) { applyTvm(DEMO ? demoTvm(action, body) : await apiJson('POST', '/tv-youtube/' + action, body)); }
+
+// Comandos do leitor: os Echo vão pelo Home Assistant, a TV pelo servidor do painel.
+const playerDo = (id, act) => (id === TVM ? tvmDo('cmd', { cmd: act }) : ha.service('media_player', MEDIA_SERVICE[act], id));
+const volumeOf = (id) => (id === TVM ? tvmTv() : id);
+const asked = (id) => (id === TVM ? 'à TV' : 'à Alexa');
+
+let tvmLinkOpen = false;
+function renderTvmLink() {
+  const box = $('.music-link');
+  if (!box) return;
+  box.hidden = musicTarget !== TVM;
+  if (box.hidden) { box.innerHTML = ''; return; }
+  if ($('input', box) && !tvm.linked) return;       // não apagar o código a meio
+  if (tvm.linked) {
+    box.innerHTML = `<p class="note">${tvm.online ? 'Ligado ao YouTube da TV.' : 'O YouTube não está aberto na TV. Pede uma música para o abrir.'} <button type="button" class="link" data-tvm="unlink">Desligar do painel</button></p>`;
+    return;
+  }
+  box.innerHTML = tvmLinkOpen ? `<form class="tvm-form"><b>Ligar o YouTube da TV</b>
+      <p class="note">Na TV, abre o YouTube e vai a Definições → Ligar com código da TV. Escreve aqui o código que aparecer. É só uma vez.</p>
+      <div><input inputmode="numeric" autocomplete="off" maxlength="20" placeholder="Código da TV" aria-label="Código da TV"><button type="submit" class="pill sel">Ligar</button></div>
+      <p class="note tvm-error" role="alert"></p></form>`
+    : `<p class="note">${icon('alert')}<span>Já dá para pedir músicas. Para ter pausa, saltar e fila, <button type="button" class="link" data-tvm="open">liga o YouTube da TV ao painel</button>.</span></p>`;
+}
+function bindTvmLink() {
+  const box = $('.music-link');
+  renderTvmLink();
+  box.addEventListener('click', async (e) => {
+    const act = e.target.closest('[data-tvm]')?.dataset.tvm;
+    if (act === 'open') { tvmLinkOpen = true; renderTvmLink(); $('input', box).focus(); }
+    if (act === 'unlink') { try { await tvmDo('unlink'); } catch (err) { toast('Não deu: ' + (err?.message || 'sem ligação')); } }
+  });
+  box.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const b = $('button', e.target), error = $('.tvm-error', box);
+    b.disabled = true; error.textContent = '';
+    try { await tvmDo('link', { code: $('input', box).value }); tvmLinkOpen = false; renderTvmLink(); toast('YouTube da TV ligado'); }
+    catch (err) { error.textContent = err?.message || 'Sem ligação'; }
+    b.disabled = false;
+  });
+}
+function demoTvm(action, body) {
+  const s = structuredClone(states[TVM]);
+  if (action === 'cmd') { s.state = body.cmd === 'pause' ? 'paused' : 'playing'; s.lc = Date.now() / 1000; }
+  if (action === 'link' && !/^\D*(\d\D*){12}$/.test(body.code || '')) throw new Error('O código da TV tem 12 algarismos.');
+  const linked = action === 'link' || (action !== 'unlink' && tvm.linked);
+  if (!linked) Object.assign(s, { state: 'idle', attributes: { friendly_name: s.attributes.friendly_name } });
+  return { rev: tvm.rev + 1, linked, online: linked, tv: 'media_player.demo_tv', state: s };
+}
+
 // Todas as fontes: tocar no nome abre-a na TV, a estrela põe ou tira dos favoritos.
 function openSources(id) {
   const list = states[id].attributes.source_list || [], favs = tvFavs(list);
@@ -1507,7 +1598,7 @@ function demoTv() {
   states['media_player.demo_tv'] = { state: 'on', attributes: { friendly_name: 'TV da sala', volume_level: 0.22, is_volume_muted: false, supported_features: 2444, source: 'Plex', source_list: ['AV', 'HDMI1', 'HDMI2', 'HDMI3', 'TV', 'APP STORE', 'AccuWeather', 'Amazon Music', 'E-Manual', 'HBO Max', 'Kids', 'Plex', 'Pluto TV – TV Ao vivo e Filmes', 'TV Browser', 'YouTube'] } };
 }
 
-let musicTarget = null;          // Echo escolhido na folha
+let musicTarget = null;          // leitor escolhido na folha (um Echo ou a TV)
 let musicQuery = '', musicResults = null, musicSeq = 0, musicTitle;
 
 // Fila e ranking vivem no servidor do painel: { entity_id: { items, active, starting, notice } }.
@@ -1541,7 +1632,7 @@ const songOf = ({ title, artist, cover, duration }) => ({ title, artist, cover, 
 
 async function queueAdd(song, top = false) {
   const r = await musicApi('/add', { entity_id: musicTarget, song: songOf(song), top });
-  toast(r.starting ? `Pedido à Alexa: ${song.title}` : `Na fila, em ${r.position}.º: ${song.title}${r.paused ? '. Começa depois da que está em pausa.' : ''}`);
+  toast(r.starting ? `Pedido ${asked(musicTarget)}: ${song.title}` : `Na fila, em ${r.position}.º: ${song.title}${r.paused ? '. Começa depois da que está em pausa.' : ''}`);
 }
 
 // Com algo a tocar ou na fila, tocar numa música pergunta o que fazer: 'play', 'top', 'end' ou null (desistiu).
@@ -1568,7 +1659,7 @@ function askWhere(song) {
 
 async function queueNext(id, itemId) {
   const r = await musicApi('/next', { entity_id: id, id: itemId });
-  if (!r.sent) toast('A Alexa ainda está a responder ao pedido anterior');
+  if (!r.sent) toast(`${id === TVM ? 'A TV' : 'A Alexa'} ainda está a responder ao pedido anterior`);
 }
 
 // Linha "A seguir" no cartão do que está a tocar.
@@ -1576,19 +1667,21 @@ function mediaUpNext(id) {
   const q = musicQueue(id), song = q.starting || q.items[0];
   if (!song) return '';
   const more = q.items.length - (q.starting ? 0 : 1);
-  const label = q.starting ? 'A pedir à Alexa' : q.active ? 'A seguir' : 'Fila parada';
+  const label = q.starting ? `A pedir ${asked(id)}` : q.active ? 'A seguir' : 'Fila parada';
   return `<button type="button" class="media-up" data-act="queue" aria-label="Abrir a fila">${icon('queue')}<span>${label}: <b>${escapeHtml(song.title)}</b>${song.artist ? ` · ${escapeHtml(song.artist)}` : ''}</span>${more > 0 ? `<small>+${more}</small>` : ''}</button>`;
 }
 
 // Igual a falar com a Alexa: ela procura no serviço de música predefinido da conta.
 // `what` é { song } (do catálogo) ou { text } ("toca …": artistas, álbuns, playlists).
-async function askAlexa(what, label) {
+// Na TV, é o servidor do painel que escolhe o vídeo do YouTube.
+async function askPlayer(what, label) {
   const id = musicTarget;
-  if (!id) { toast('Nenhum Echo disponível'); return; }
+  if (!id) { toast('Nenhum Echo nem TV disponível'); return; }
   const before = states[id]?.attributes.media_title;
   const sentAt = Date.now() / 1000 - 2;
   await musicApi('/play', { entity_id: id, ...what });
-  toast(`Pedido à Alexa: ${label}`);
+  toast(`Pedido ${asked(id)}: ${label}`);
+  if (id === TVM) return;                  // a própria TV mostra o que aconteceu
   setTimeout(async () => {
     const s = states[id];
     if (s?.state === 'playing' && s.attributes.media_title) {
@@ -1619,24 +1712,29 @@ async function musicSearch(q) {
   return (await res.json()).results;
 }
 
+let musicPlayersShown = '';
 function buildMusic() {
   const players = mediaPlayers().map((e) => e.entity_id);
   if (!players.includes(musicTarget)) musicTarget = players.find(mediaActive) || players[0] || null;
+  musicPlayersShown = players.join();
   $('#sheet-body').innerHTML = `
     ${players.length > 1 ? `<div class="pills music-players">${players.map((id) => `<button type="button" class="pill ${id === musicTarget ? 'sel' : ''}" data-player="${id}">${escapeHtml(nameOf(id))}</button>`).join('')}</div>` : ''}
+    <div class="music-link"></div>
     <div class="music-vol"></div>
     <div class="music-lights"></div>
     <form class="music-form" role="search">${icon('search')}<input type="search" enterkeyhint="search" autocomplete="off" maxlength="120" placeholder="Música, artista ou álbum" aria-label="Procurar música" value="${escapeHtml(musicQuery)}"></form>
     <div class="music-list" aria-live="polite"></div>`;
   const vol = rangeControl('Volume', 'volume', 0, 100, (v) => `${v} %`, (v) => {
-    ha.service('media_player', 'volume_set', musicTarget, { volume_level: v / 100 }).catch(() => toast('Não foi possível mudar o volume'));
+    ha.service('media_player', 'volume_set', volumeOf(musicTarget), { volume_level: v / 100 }).catch(() => toast('Não foi possível mudar o volume'));
   });
   $('.music-vol').appendChild(vol.wrap);
   sheetControls = { vol };
   buildMusicLights();
+  bindTvmLink();
   for (const b of document.querySelectorAll('.music-players button')) b.addEventListener('click', () => {
     musicTarget = b.dataset.player;
     for (const o of b.parentElement.children) o.classList.toggle('sel', o === b);
+    renderTvmLink();
     updateSheet();
     renderMusicList();
   });
@@ -1659,11 +1757,11 @@ function buildMusic() {
     row.classList.add('busy');
     try {
       if (act === 'play' && where !== 'play') await queueAdd(song, where === 'top');
-      else if (act === 'play') await askAlexa({ song: songOf(song) }, `${song.title}, de ${song.artist}`);
+      else if (act === 'play') await askPlayer({ song: songOf(song) }, `${song.title}, de ${song.artist}`);
       // REVIEW(Codex): A opção direta também aceita o nome de uma música e ignora
       // o diálogo da fila. Avaliar o comportamento para esse caminho e testar com
       // reprodução ativa, preservando pedidos de artistas e playlists.
-      else if (act === 'text') await askAlexa({ text: musicQuery }, musicQuery);
+      else if (act === 'text') await askPlayer({ text: musicQuery }, musicQuery);
       else if (act === 'add') await queueAdd(song);
       else if (act === 'next') await queueNext(musicTarget, id);
       else await musicApi('/' + act, { entity_id: musicTarget, id, to: v ? +v : 0 });   // move, remove, clear
@@ -1704,7 +1802,7 @@ function renderMusicList(note = '') {
 }
 
 function musicFound(note) {
-  const direct = `<button type="button" class="music-row direct" data-do="text"><span class="music-cover">${icon('music')}</span><span class="music-text"><b>Pedir “${escapeHtml(musicQuery)}”</b><small>Serve para artistas, álbuns, playlists e rádios</small></span></button>`;
+  const direct = `<button type="button" class="music-row direct" data-do="text"><span class="music-cover">${icon('music')}</span><span class="music-text"><b>Pedir “${escapeHtml(musicQuery)}”</b><small>${musicTarget === TVM ? 'Toca o primeiro resultado do YouTube' : 'Serve para artistas, álbuns, playlists e rádios'}</small></span></button>`;
   const rows = (musicResults || []).map((t, i) => songRow(t, i, `<small class="music-dur">${t.duration ? mmss(t.duration) : ''}</small>`, '', t.album)).join('');
   const msg = note || (musicResults && !musicResults.length ? 'Nada encontrado com esse nome.' : '');
   return direct + (msg ? `<p class="note">${escapeHtml(msg)}</p>` : '') + (note === 'A procurar…' ? '' : rows);
@@ -1836,17 +1934,19 @@ function demoMedia() {
     media_position: 42, media_position_updated_at: new Date().toISOString(), volume_level: 0.4, supported_features: 22061, entity_picture: '/_casa/icon-512.png' } };
 }
 
-const demoQueue = { items: [], active: false, starting: null, notice: '' };
+const demoQueues = {};
 function demoMusic(action, body) {
-  const q = demoQueue, id = 'media_player.demo_echo', extra = {};
-  const play = (t) => ha.emit({ c: { [id]: { '+': { s: 'playing', lc: Date.now() / 1000, a: { media_title: t.title, media_artist: t.artist, media_album_name: t.album || '', media_duration: t.duration || 200, media_position: 0, media_position_updated_at: new Date().toISOString(), entity_picture: t.cover || '' } } } } });
+  const id = body?.entity_id || 'media_player.demo_echo', extra = {};
+  const q = demoQueues[id] ||= { items: [], active: false, starting: null, notice: '' };
+  const play = (t) => (id === TVM ? applyTvm({ ...tvm, rev: tvm.rev + 1, state: { state: tvm.linked ? 'playing' : 'idle', lc: Date.now() / 1000, attributes: { friendly_name: nameOf(TVM), ...(tvm.linked ? {
+    media_title: t.title, media_artist: t.artist, media_duration: t.duration || 200, media_position: 0, media_position_updated_at: new Date().toISOString(), supported_features: 16433 } : {}) } } }) : ha.emit({ c: { [id]: { '+': { s: 'playing', lc: Date.now() / 1000, a: { media_title: t.title, media_artist: t.artist, media_album_name: t.album || '', media_duration: t.duration || 200, media_position: 0, media_position_updated_at: new Date().toISOString(), entity_picture: t.cover || '' } } } } }));
   if (action === '/play' && body.song) play(body.song);
   else if (action === '/add') { q.items.splice(body.top ? 0 : q.items.length, 0, { id: String(Math.random()).slice(2, 10), ...body.song }); q.active = true; extra.position = body.top ? 1 : q.items.length; }
   else if (action === '/next') { const i = Math.max(0, q.items.findIndex((t) => t.id === body.id)); const [t] = q.items.splice(i, 1); if (t) play(t); extra.sent = !!t; }
   else if (action === '/remove') q.items = q.items.filter((t) => t.id !== body.id);
   else if (action === '/move') { const i = q.items.findIndex((t) => t.id === body.id); q.items.splice(body.to, 0, ...q.items.splice(i, 1)); }
   else if (action === '/clear') q.items = [];
-  return { queues: { [id]: structuredClone(q) }, top: DEMO_SONGS.map((t, i) => ({ ...t, count: 7 - 3 * i })), ...extra };
+  return { queues: structuredClone(demoQueues), top: DEMO_SONGS.map((t, i) => ({ ...t, count: 7 - 3 * i })), ...extra };
 }
 
 /* ---------- histórico de consumo (folha "Energia", aberta pelo chip de hoje) ---------- */
@@ -2618,13 +2718,15 @@ function updateSheet() {
     return;
   }
   if (item === 'music') {
+    // A TV ligou ou desligou com a folha aberta: refazer a escolha de leitores (sem apagar o que se escreve).
+    if (musicPlayersShown !== mediaPlayers().map((e) => e.entity_id).join() && !$('#sheet-body').contains(document.activeElement)) buildMusic();
     const a = states[musicTarget]?.attributes;
     const active = musicTarget && mediaActive(musicTarget);
     $('#sheet-title').textContent = 'Música';
-    $('#sheet-sub').textContent = active ? `${a.media_title}${a.media_artist ? ` · ${a.media_artist}` : ''}` : musicTarget ? nameOf(musicTarget) : 'Nenhum Echo disponível';
+    $('#sheet-sub').textContent = active ? `${a.media_title}${a.media_artist ? ` · ${a.media_artist}` : ''}` : musicTarget ? nameOf(musicTarget) : 'Nenhum Echo nem TV disponível';
     icEl.innerHTML = icon('music'); icEl.classList.toggle('on', !!active); icEl.style.setProperty('--glow', '140, 202, 255');
     power.hidden = true;
-    const v = a?.volume_level;
+    const v = states[volumeOf(musicTarget)]?.attributes.volume_level;
     $('#sheet-body .music-vol').hidden = typeof v !== 'number';
     if (typeof v === 'number') sheetControls.vol?.set(Math.round(v * 100));
     renderMusicLights();

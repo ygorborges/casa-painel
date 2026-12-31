@@ -385,10 +385,15 @@ async def on_startup(app: web.Application) -> None:
     app["rain"] = Rain(app, HA_URL, ha_token, save_state)
     app["rain_task"] = asyncio.create_task(app["rain"].run())
 
-    # Ranking das músicas pedidas e fila de música da Alexa.
+    # Ranking das músicas pedidas e fila de música da Alexa e da TV.
     from music import Music
     app["music"] = Music(app["api"], HA_URL, ha_token, DATA / "musica.json")
+    # A TV entra como mais um leitor, pela app do YouTube.
+    from tv_youtube import ENTITY, TvYouTube
+    app["tv"] = TvYouTube(app["music"], HA_URL, ha_token, DATA / "tv_youtube.json")
+    app["music"].attach(ENTITY, app["tv"])
     app["music_task"] = asyncio.create_task(app["music"].run())
+    app["tv_task"] = asyncio.create_task(app["tv"].run())
 
     # Modo cinema (sala às escuras).
     from cinema import Cinema
@@ -412,6 +417,36 @@ async def api_rain(request: web.Request) -> web.Response:
     except Exception as exc:
         rain.error = str(exc)
     return web.json_response(rain.public())
+
+
+async def api_tv_youtube(request: web.Request) -> web.Response:
+    """O que o YouTube da TV está a tocar. Com ?rev=N espera (até 25 s) por uma mudança."""
+    await require_auth(request)
+    try:
+        rev = int(request.query.get("rev", "-1"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="rev inválido")
+    return web.json_response(await request.app["tv"].wait_change(rev))
+
+
+async def api_tv_youtube_do(request: web.Request) -> web.Response:
+    """link {code}: emparelha com o código que a TV mostra · unlink · cmd {cmd: play|pause|next|prev}."""
+    await require_auth(request)
+    tv, action = request.app["tv"], request.match_info["action"]
+    body = await request.json() if request.can_read_body else {}
+    try:
+        if action == "link":
+            await tv.link(str(body.get("code") or ""))
+        elif action == "unlink":
+            tv.unlink()
+        else:
+            await tv.control(str(body.get("cmd") or ""))
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc))
+    except Exception as exc:
+        log.warning("YouTube da TV (%s): %s", action, exc or type(exc).__name__)
+        raise web.HTTPBadGateway(text="O YouTube da TV não respondeu")
+    return web.json_response(tv.public())
 
 
 async def api_music_search(request: web.Request) -> web.Response:
@@ -464,7 +499,7 @@ async def api_music_do(request: web.Request) -> web.Response:
     m, action, body = request.app["music"], request.match_info["action"], await request.json()
     entity, item_id = str(body.get("entity_id", "")), str(body.get("id") or "")
     if entity not in m.players:
-        raise web.HTTPBadRequest(text="Echo desconhecido ou Home Assistant sem ligação")
+        raise web.HTTPBadRequest(text="Leitor desconhecido ou Home Assistant sem ligação")
     try:
         if action == "add":
             return music_reply(request.app, **m.add(entity, music.clean_song(body.get("song")), bool(body.get("top"))))
@@ -483,7 +518,7 @@ async def api_music_do(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text=str(exc))
     except Exception as exc:
         log.warning("Música (%s): %s", action, exc)
-        raise web.HTTPBadGateway(text="O Home Assistant não aceitou o pedido")
+        raise web.HTTPBadGateway(text="O pedido não foi aceite")
     return music_reply(request.app)
 
 
@@ -576,6 +611,7 @@ async def on_cleanup(app: web.Application) -> None:
     app["rain_task"].cancel()
     app["lights_task"].cancel()
     app["music_task"].cancel()
+    app["tv_task"].cancel()
     app["music_lights_task"].cancel()
     app["cinema_task"].cancel()
     await app["api"].close()
@@ -604,6 +640,8 @@ def make_app() -> web.Application:
     app.router.add_get("/_casa/api/energy", api_energy)
     app.router.add_get("/_casa/api/music", api_music)
     app.router.add_get("/_casa/api/music/search", api_music_search)
+    app.router.add_get("/_casa/api/tv-youtube", api_tv_youtube)
+    app.router.add_post("/_casa/api/tv-youtube/{action:link|unlink|cmd}", api_tv_youtube_do)
     app.router.add_get("/_casa/api/music/refusal", api_music_refusal)
     app.router.add_post("/_casa/api/music/{action:play|add|next|remove|move|clear}", api_music_do)
     app.router.add_post("/_casa/api/rain-settings", api_rain_settings)

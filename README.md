@@ -40,11 +40,16 @@ Modo demonstração, sem login: `http://localhost:8440/?demo`. Usa `static/demo.
 
 Ficam em `data/estado.json` (fora do git), valendo para todos os aparelhos. API: `GET /_casa/api/state`, `POST /_casa/api/locks`, `POST /_casa/api/critical`, `POST /_casa/api/as-light`, `POST /_casa/api/timers`, `DELETE /_casa/api/timers/<id>`, todas exigindo um token válido do HA (conferido no próprio HA).
 
-## Música na Alexa
+## Música na Alexa e na TV
 
 - `music.py`; precisa da integração Alexa Devices. A busca usa o catálogo público do Deezer e quem toca é a Alexa, no serviço de música predefinido da conta.
 - **Mais pedidas**: conta uma música quando foi pedida, por voz ou pelo painel, e começou mesmo a tocar; as que uma rádio ou playlist escolhe não contam. Na primeira vez, importa o que o Home Assistant ainda guarda (cerca de 10 dias). O título e o artista das músicas pedidas vão ao Deezer para encontrar a capa.
 - **Fila**: a integração não dá acesso à fila da Alexa, por isso o servidor segue a posição da música e pede a seguinte um pouco antes de a atual acabar, mesmo com a app fechada. "Alexa, próxima" também avança a fila. Depois de 30 min sem música, a fila para até alguém tocar em "Tocar a fila".
+- **TV** (`tv_youtube.py`): com uma TV VIDAA ligada (integração do Home Assistant), ela aparece ao lado dos Echo na folha Música e toca pela app do YouTube. O painel escolhe o vídeo que melhor corresponde ao título, ao artista e à duração. Sem mais nada, já dá para pedir músicas.
+  - Para ter pausa, saltar, posição e fila, liga-se uma vez a app ao painel: na TV, YouTube → Definições → Ligar com código da TV, e escreve-se o código na folha Música. A chave fica em `data/tv_youtube.json` (fora do git) e apaga-se em "Desligar do painel".
+  - É a ligação que o telemóvel usa para comandar o YouTube da TV. Não é uma API oficial: pode deixar de funcionar. Pode haver anúncios.
+  - A Alexa que vem dentro da TV não entra na lista: recusa os serviços de música.
+  - Testes: `python -m unittest test_tv_youtube`.
 - Tudo fica em `data/musica.json`.
 
 Com uma música a tocar, em pausa ou na fila, tocar noutra pergunta se é para tocar já, pôr no topo ou pôr no fim.
