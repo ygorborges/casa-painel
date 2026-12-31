@@ -210,7 +210,7 @@ def has_screen(info: dict) -> bool:
 
 # ---------- a TV como leitor do painel ----------
 
-AD = ("1081", "1082")
+AD, SKIPPED = "1081", "1082"                  # estados do YouTube: anúncio a passar, anúncio saltado
 
 
 class TvYouTube:
@@ -324,9 +324,11 @@ class TvYouTube:
         if name == "loungeStatus" and not has_screen(a):
             raise Gone("a app do YouTube não está aberta")
         if name in ("onAdStateChange", "adPlaying"):
-            # REVIEW(Codex): adState=0 não limpa self.ad neste ramo. Tratar o fim
-            # do anúncio e testar a sequência início → fim sem onStateChange adicional.
-            if not self.ad and str(a.get("adState", "1")) not in ("-1", "0"):
+            state = str(a.get("adState", "1"))
+            if state in ("0", SKIPPED):
+                if number(a.get("currentTime"), 1.0) > 0:      # o 0 também aparece aos 0 s, quando ele começa
+                    await self._ad_over()
+            elif state != "-1" and not self.ad:
                 self.ad = True
                 self._publish()
             return
@@ -342,7 +344,10 @@ class TvYouTube:
                 self.pos = self.duration = 0.0
             self.now = {"id": vid, **await self._describe(vid)}
         code = str(a.get("state") or self.code)
-        self.ad = code in AD
+        if code == SKIPPED:
+            await self._ad_over()
+            return
+        self.ad = code == AD
         if not self.ad:
             self.code = code
             self.pos = number(a.get("currentTime"), self.pos)
@@ -350,6 +355,14 @@ class TvYouTube:
         elif not self.code or vid:
             self.code = "2"
         self._publish()
+
+    async def _ad_over(self) -> None:
+        """Acabou o anúncio. A TV pode não dizer mais nada, por isso pergunta-se onde vai a música."""
+        if not self.ad:
+            return
+        self.ad = False
+        self._publish()
+        await self.lounge.command("getNowPlaying")
 
     async def _describe(self, vid: str) -> dict:
         """Nome do vídeo: a música que se pediu aqui, ou o que o YouTube diz dele."""

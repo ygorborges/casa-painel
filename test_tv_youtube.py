@@ -1,6 +1,7 @@
 """Escolha do vídeo e leitura das respostas do YouTube (sem rede)."""
 import json
 import unittest
+from pathlib import Path
 
 import tv_youtube as tv
 
@@ -51,6 +52,67 @@ class Respostas(unittest.TestCase):
         self.assertTrue(tv.has_screen({"devices": '[{"type": "LOUNGE_SCREEN"}]'}))
         self.assertFalse(tv.has_screen({"devices": '[{"type": "REMOTE_CONTROL"}]'}))
         self.assertFalse(tv.has_screen({}))
+
+
+class Anuncios(unittest.IsolatedAsyncioTestCase):
+    """O fim do anúncio tem de chegar ao painel e à fila mesmo sem outro aviso da TV."""
+
+    def setUp(self):
+        test = self
+        self.states, self.commands = [], []
+
+        class Music:
+            def on_player(self, entity, now, state, attrs):
+                test.states.append((state, bool(attrs.get("ad"))))
+
+        class Lounge:
+            async def command(self, name, **args):
+                test.commands.append(name)
+
+        self.tv = tv.TvYouTube(Music(), "", lambda: "", Path("nao-existe.json"))
+        self.tv.lounge = Lounge()
+        self.tv.known["v"] = {"title": "Canção", "artist": "Artista", "cover": "", "music": True}
+
+    async def send(self, *events):
+        for name, args in events:
+            await self.tv._on_event(name, args)
+
+    def video(self, state, at="60"):
+        return "nowPlaying", {"videoId": "v", "state": state, "currentTime": at, "duration": "200"}
+
+    async def test_a_meio_da_musica(self):
+        await self.send(self.video("1"), ("onAdStateChange", {"adState": "1", "currentTime": "0"}),
+                        ("onAdStateChange", {"adState": "0", "currentTime": "15"}))
+        self.assertEqual(self.states, [("playing", False), ("paused", True), ("playing", False)])
+        self.assertEqual(self.commands, ["getNowPlaying"])       # a posição ficou velha: pergunta-se à TV
+
+    async def test_saltado(self):
+        await self.send(self.video("1"), ("onAdStateChange", {"adState": "1", "currentTime": "0"}),
+                        ("onAdStateChange", {"adState": "1082", "currentTime": "6"}))
+        self.assertEqual((self.states[-1], self.commands), (("playing", False), ["getNowPlaying"]))
+        await self.send(("onStateChange", {"state": "1081"}), ("onStateChange", {"state": "1082"}))
+        self.assertEqual((self.states[-1], self.commands), (("playing", False), ["getNowPlaying"] * 2))
+
+    async def test_antes_da_musica(self):
+        await self.send(self.video("1081", "0"), ("onAdStateChange", {"adState": "0", "currentTime": "15"}))
+        self.assertEqual(self.commands, ["getNowPlaying"])
+        await self.send(self.video("1", "0"))                    # a resposta da TV
+        self.assertEqual(self.states[-1], ("playing", False))
+
+    async def test_depois_da_musica_a_fila_pode_avancar(self):
+        await self.send(self.video("1", "150"), self.video("0", "200"), ("onAdStateChange", {"adState": "1", "currentTime": "0"}),
+                        ("onAdStateChange", {"adState": "0", "currentTime": "15"}))
+        self.assertEqual(self.states[-2:], [("paused", True), ("idle", False)])
+
+    async def test_zero_no_inicio_nao_e_o_fim(self):
+        await self.send(self.video("1"), ("onAdStateChange", {"adState": "1", "currentTime": "0"}),
+                        ("onAdStateChange", {"adState": "0", "currentTime": "0"}))
+        self.assertEqual((self.states[-1], self.commands), (("paused", True), []))
+
+    async def test_fim_repetido_ou_sem_anuncio_nao_faz_nada(self):
+        await self.send(self.video("1"), ("onAdStateChange", {"adState": "0", "currentTime": "15"}),
+                        ("onAdStateChange", {"adState": "1082", "currentTime": "15"}))
+        self.assertEqual((self.states, self.commands), ([("playing", False)], []))
 
 
 if __name__ == "__main__":
