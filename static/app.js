@@ -1635,17 +1635,25 @@ async function queueAdd(song, top = false) {
   toast(r.starting ? `Pedido ${asked(musicTarget)}: ${song.title}` : `Na fila, em ${r.position}.º: ${song.title}${r.paused ? '. Começa depois da que está em pausa.' : ''}`);
 }
 
+// A música da lista que o texto escrito nomeia ("título" ou "título artista"), se houver.
+const plainText = (s) => (s || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+function songNamed(text) {
+  const q = plainText(text), has = (s) => s && ` ${q} `.includes(` ${s} `);
+  return (musicResults || []).find((t) => { const title = plainText(t.title); return title && (q === title || (has(title) && has(plainText(t.artist)))); });
+}
+
 // Com algo a tocar ou na fila, tocar numa música pergunta o que fazer: 'play', 'top', 'end' ou null (desistiu).
-function askWhere(song) {
+// Com `text` (o botão "Pedir …"), `song` só existe se o texto for uma música: o resto não entra na fila.
+function askWhere(song, text = '') {
   const n = musicQueue(musicTarget).items.length;
   const opt = (v, ic, label, hint) => `<button type="button" value="${v}">${icon(ic)}<span><b>${label}</b><small>${hint}</small></span></button>`;
   const dlg = document.createElement('dialog');
   dlg.className = 'where';
   dlg.setAttribute('aria-label', 'Onde pôr a música');
-  dlg.innerHTML = `<div class="where-song">${songCover(song)}${songText(song)}</div>
+  dlg.innerHTML = `<div class="where-song">${songCover(song || {})}${songText(text ? { title: `Pedir “${text}”`, artist: song ? `${song.title} · ${song.artist}` : '' } : song)}</div>
     ${opt('play', 'play', 'Tocar agora', n ? 'Interrompe a atual; a fila continua depois' : 'Interrompe a atual')}
-    ${opt('top', 'up', n ? 'No topo da fila' : 'A seguir', n ? 'É a próxima a tocar' : 'Entra na fila e toca quando a atual acabar')}
-    ${!n ? '' : opt('end', 'queueAdd', 'No fim da fila', `Depois ${n === 1 ? 'da música que já lá está' : `das ${n} que já lá estão`}`)}
+    ${song ? opt('top', 'up', n ? 'No topo da fila' : 'A seguir', n ? 'É a próxima a tocar' : 'Entra na fila e toca quando a atual acabar') : '<p class="note">Artistas, álbuns e playlists não entram na fila. Para não interromper, escolhe uma música da lista.</p>'}
+    ${!n || !song ? '' : opt('end', 'queueAdd', 'No fim da fila', `Depois ${n === 1 ? 'da música que já lá está' : `das ${n} que já lá estão`}`)}
     <button type="button" class="where-no" value="">Cancelar</button>`;
   for (const img of dlg.querySelectorAll('img')) img.addEventListener('error', () => img.remove());
   document.body.appendChild(dlg);
@@ -1750,18 +1758,16 @@ function buildMusic() {
     const { do: act, i, id, v } = b.dataset;
     if (act === 'tab') { setMusicTab(v); renderMusicList(); if (v === 'top') loadTop(); return; }
     if (act === 'days') { music.days = +v; music.top = null; renderMusicList(); loadTop(); return; }
-    const song = i !== undefined ? (musicQuery.length >= 2 ? musicResults : music.top)[+i] : null;
+    const text = act === 'text' ? musicQuery : '';
+    const song = i !== undefined ? (musicQuery.length >= 2 ? musicResults : music.top)[+i] : text ? songNamed(text) : null;
     const row = b.closest('.music-item') || b;
     let where = 'play';
-    if (act === 'play' && (mediaActive(musicTarget) || musicQueue(musicTarget).items.length || musicQueue(musicTarget).starting)) { where = await askWhere(song); if (!where) return; }
+    if ((act === 'play' || text) && (mediaActive(musicTarget) || musicQueue(musicTarget).items.length || musicQueue(musicTarget).starting)) { where = await askWhere(song, text); if (!where) return; }
     row.classList.add('busy');
     try {
-      if (act === 'play' && where !== 'play') await queueAdd(song, where === 'top');
+      if (where !== 'play') await queueAdd(song, where === 'top');
       else if (act === 'play') await askPlayer({ song: songOf(song) }, `${song.title}, de ${song.artist}`);
-      // REVIEW(Codex): A opção direta também aceita o nome de uma música e ignora
-      // o diálogo da fila. Avaliar o comportamento para esse caminho e testar com
-      // reprodução ativa, preservando pedidos de artistas e playlists.
-      else if (act === 'text') await askPlayer({ text: musicQuery }, musicQuery);
+      else if (text) await askPlayer({ text }, text);
       else if (act === 'add') await queueAdd(song);
       else if (act === 'next') await queueNext(musicTarget, id);
       else await musicApi('/' + act, { entity_id: musicTarget, id, to: v ? +v : 0 });   // move, remove, clear

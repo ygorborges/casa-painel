@@ -492,6 +492,7 @@ h1 {
 .where button .ic { width: 21px; height: 21px; flex-shrink: 0; }
 .where button b, .where button small { display: block; }
 .where button small { margin-top: 2px; font-size: 12.5px; color: var(--muted); }
+.where .note { margin: 12px 4px 4px; }
 .where .where-no { justify-content: center; background: none; font-weight: 600; color: var(--muted); }
 .music-link .note { margin: 0 2px 14px; }
 .music-link .note:has(.ic) { display: flex; gap: 8px; align-items: flex-start; }
