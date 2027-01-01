@@ -226,7 +226,8 @@ class TvYouTube:
         self.lounge: Lounge | None = None         # só enquanto a app da TV responde
         self.now: dict = {}                       # vídeo atual: id, title, artist, cover, music
         self.known: dict[str, dict] = {}          # vídeo -> música pedida aqui, ou o nome do vídeo
-        self.code, self.pos, self.duration, self.ad = "", 0.0, 0.0, False
+        self.asked = ""                           # último vídeo pedido por aqui
+        self.code, self.pos, self.pos_at, self.duration, self.ad = "", 0.0, time.time(), 0.0, False
         self.state, self.attrs, self.since = "idle", {}, time.time()
         self.try_until = 0.0                      # acabámos de abrir a app: insistir na ligação
         self.wake, self.stop, self.changed, self.rev = asyncio.Event(), asyncio.Event(), asyncio.Event(), 1
@@ -292,12 +293,19 @@ class TvYouTube:
             attrs = {"media_title": self.now["title"], "media_artist": self.now["artist"], "media_duration": round(self.duration),
                      "media_position": round(self.pos, 1), "media_position_updated_at": datetime.now(timezone.utc).isoformat(),
                      "entity_picture": self.now["cover"], "supported_features": FEATURES,
-                     "ad": self.ad, "music": self.now["music"]}
+                     "ad": self.ad, "music": self.now["music"], "asked": self.now["id"] == self.asked}
         if state != self.state or attrs.get("media_title") != self.attrs.get("media_title"):
             self.since = now
         self.state, self.attrs = state, attrs
         self.music.on_player(ENTITY, now, state, attrs)
         self._bump()
+
+    def _advance(self) -> None:
+        """A TV só diz a posição quando algo muda: antes de publicar, conta o tempo que tocou desde então."""
+        now = time.time()
+        if self.state == "playing":
+            self.pos += now - self.pos_at
+        self.pos_at = now
 
     def _over(self) -> bool:
         return bool(self.duration) and self.pos >= self.duration - 3
@@ -329,6 +337,7 @@ class TvYouTube:
                 if number(a.get("currentTime"), 1.0) > 0:      # o 0 também aparece aos 0 s, quando ele começa
                     await self._ad_over()
             elif state != "-1" and not self.ad:
+                self._advance()
                 self.ad = True
                 self._publish()
             return
@@ -339,6 +348,7 @@ class TvYouTube:
             self.now, self.code, self.ad = {}, "", False
             self._publish()
             return
+        self._advance()
         if vid:
             if vid != self.now.get("id"):
                 self.pos = self.duration = 0.0
@@ -350,8 +360,9 @@ class TvYouTube:
         self.ad = code == AD
         if not self.ad:
             self.code = code
-            self.pos = number(a.get("currentTime"), self.pos)
-            self.duration = number(a.get("duration"), self.duration) or self.duration
+            if code != "-1":                         # ainda a carregar: os números podem ser os do anúncio
+                self.pos = number(a.get("currentTime"), self.pos)
+                self.duration = number(a.get("duration"), self.duration) or self.duration
         elif not self.code or vid:
             self.code = "2"
         self._publish()
@@ -360,6 +371,7 @@ class TvYouTube:
         """Acabou o anúncio. A TV pode não dizer mais nada, por isso pergunta-se onde vai a música."""
         if not self.ad:
             return
+        self._advance()
         self.ad = False
         self._publish()
         await self.lounge.command("getNowPlaying")
@@ -496,6 +508,7 @@ class TvYouTube:
             if not videos:
                 raise ValueError("Não encontrei nada no YouTube com esse nome.")
             vid = videos[0]["id"]
+        self.asked = vid
         if self.lounge and self._in_app():
             try:
                 await self.lounge.command("setPlaylist", videoId=vid)

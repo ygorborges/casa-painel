@@ -119,6 +119,7 @@ class Track:
     start: float            # quando se viu começar (epoch)
     counted: bool = False   # já entrou no ranking
     natural: bool = False   # veio a seguir a outra que tocou até ao fim (rádio, álbum, playlist)
+    stray: bool = False     # a TV pô-la sozinha (reprodução automática): ninguém a pediu aqui
 
 
 TEXT_COMMAND = re.compile(r"toca a música (.+) de (.+)", re.I)
@@ -137,6 +138,7 @@ class Player:
         self.pos, self.pos_at, self.pos_stamp = 0.0, 0.0, None
         self.ended_at = 0.0                     # quando parou depois de tocar até ao fim (0 = não foi o caso)
         self.last_playing = 0.0
+        self.ad = False                         # em pausa por causa de um anúncio (só na TV)
         self.asked: list[tuple[float, dict, str]] = []     # pedidos do painel à espera de começar
         self.voice: tuple[float, dict] | None = None       # pedido por voz à espera de começar
 
@@ -149,16 +151,19 @@ class Player:
         return self.track.duration - self.elapsed(now)
 
     def busy(self, now: float) -> bool:
-        """A tocar, ou em pausa há pouco (ainda pode ser retomada)."""
-        return self.state == "playing" or (self.state == "paused" and now - self.last_playing < 600)
+        """A tocar, com um anúncio pelo meio, ou em pausa há pouco (ainda pode ser retomada)."""
+        return self.state == "playing" or self.ad or (self.state == "paused" and now - self.last_playing < 600)
 
     def on_state(self, now: float, state: str, a: dict, live: bool = True) -> Track | None:
         """Novo estado do media_player. Devolve a música, se começou uma agora."""
         before, old = self.state, self.track
         played = self.elapsed(now)
-        finished = bool(old and old.duration and before == "playing" and played >= old.duration - 8)
-        if before == "playing":
+        # Um anúncio nos últimos segundos põe a música em pausa: também conta como ter chegado ao fim.
+        finished = bool(old and old.duration and (before == "playing" or self.ad)
+                        and played >= max(old.duration - 8, old.duration / 2))
+        if before == "playing" or self.ad:
             self.last_playing = now
+        self.ad = bool(a.get("ad"))
 
         title, artist = a.get("media_title") or "", a.get("media_artist") or ""
         stamp, pos = a.get("media_position_updated_at"), a.get("media_position")
@@ -186,11 +191,15 @@ class Player:
         if not title:
             self.track = None
             return None
+        duration = float(a.get("media_duration") or 0)
         if not fresh:
+            # O primeiro aviso da TV vem sem duração (ou traz um anúncio); a certa só chega depois.
+            old.duration = duration or old.duration
             return None
 
-        track = Track(title, artist, a.get("media_album_name") or "", float(a.get("media_duration") or 0), now,
-                      natural=finished or bool(self.ended_at and now - self.ended_at < 3))
+        natural = finished or bool(self.ended_at and now - self.ended_at < 3)
+        track = Track(title, artist, a.get("media_album_name") or "", duration, now, natural=natural,
+                      stray=natural and a.get("asked") is False)
         self.track = track
         self.recent.append(track)
         self._match_asked(track, now)
@@ -252,6 +261,8 @@ class Player:
 
 LEAD_START, LEAD_MIN, LEAD_MAX = 3.0, 0.5, 8.0   # segundos antes do fim a que se pede a música seguinte
 START_TIMEOUT = 25       # sem começar ao fim disto, o pedido falhou
+AD_TIME = 90             # na TV, com um anúncio a passar, espera-se mais isto
+SETTLE = 4               # a TV diz "parada" por instantes entre a música e o anúncio
 IDLE_OFF = 30 * 60       # sem música há mais do que isto, a fila deixa de avançar sozinha
 MAX_QUEUE = 50
 TV_PLATFORMS = ("vidaa", "hisense_tv")
@@ -279,6 +290,7 @@ class Music:
         self.remotes: dict[str, object] = {}     # leitores que não são da Alexa (a TV)
         self.tv = ""                             # media_player da TV no Home Assistant
         self.inflight: dict[str, dict] = {}      # pedido da fila à espera de começar a tocar
+        self.asking: dict[str, float] = {}       # pedido direto ("tocar agora") que ainda não começou
         self.start_now: set[str] = set()
         self.wait_until: dict[str, float] = {}
         self.notices: dict[str, dict] = {}
@@ -361,7 +373,11 @@ class Music:
     def on_player(self, entity: str, now: float, state: str, attrs: dict) -> None:
         track = self.players[entity].on_state(now, state, attrs)
         if track:
+            self.asking.pop(entity, None)
             self._started(entity, track, now)
+            q = self.queue(entity)
+            if track.stray and q["active"] and q["items"] and entity not in self.inflight:
+                self._spawn(self.play_from_queue(entity, why="a TV passou sozinha a outro vídeo"))
 
     async def _send(self, entity: str, song: dict | None, text: str = "") -> None:
         if entity in self.remotes:
@@ -387,15 +403,28 @@ class Music:
 
     async def play(self, entity: str, song: dict | None, text: str = "") -> None:
         """Toca já. Uma música do catálogo, ou texto livre ("toca …": artistas, álbuns, playlists)."""
+        now = self.asking[entity] = time.time()
         if song:
-            self.players[entity].ask(time.time(), song, "painel")
-        await self._send(entity, song, text)
+            self.players[entity].ask(now, song, "painel")
+        try:
+            await self._send(entity, song, text)
+        except BaseException:
+            self.asking.pop(entity, None)
+            raise
 
     # ----- fila -----
 
     def lead(self, entity: str) -> float:
         remote = self.remotes.get(entity)
         return self.data["leads"].get(entity, remote.lead) if remote else self.data["lead"]
+
+    def _start_limit(self, entity: str) -> float:
+        """Quanto se espera por uma música pedida. Na TV, um anúncio conta à parte."""
+        remote = self.remotes.get(entity)
+        return START_TIMEOUT if not remote else remote.start_timeout + (AD_TIME if self.players[entity].ad else 0)
+
+    def _asking(self, entity: str, now: float) -> bool:
+        return now - self.asking.get(entity, 0) < self._start_limit(entity)
 
     def queue(self, entity: str) -> dict:
         return self.data["queues"].setdefault(entity, {"items": [], "active": False})
@@ -414,7 +443,7 @@ class Music:
         now, player = time.time(), self.players[entity]
         if not player.busy(now) and entity not in self.inflight:
             self.start_now.add(entity)
-            return {"starting": place == 1, "position": place}
+            return {"starting": place == 1 and not self._asking(entity, now), "position": place}
         return {"starting": False, "position": place, "paused": player.state == "paused"}
 
     def remove(self, entity: str, item_id: str) -> None:
@@ -438,9 +467,9 @@ class Music:
     async def skip(self, entity: str, item_id: str | None = None) -> bool:
         """Alguém tocou em 'seguinte' (ou numa música da fila)."""
         self.notices.pop(entity, None)
-        return await self.play_from_queue(entity, item_id)
+        return await self.play_from_queue(entity, item_id, "pedido na app")
 
-    async def play_from_queue(self, entity: str, item_id: str | None = None) -> bool:
+    async def play_from_queue(self, entity: str, item_id: str | None = None, why: str = "") -> bool:
         """Toca já a música seguinte da fila (ou a escolhida); a fila continua depois dela."""
         q = self.queue(entity)
         if item_id:
@@ -455,6 +484,7 @@ class Music:
         player, now = self.players[entity], time.time()
         left = player.remaining(now)
         self.inflight[entity] = {"item": item, "sent": now, "near_end": left is not None and left <= LEAD_MAX + 1}
+        log.info("Fila: a pedir %s (%s)", item["title"], why or "a seguinte")
         player.ask(now, item, "fila")
         try:
             await self._send(entity, item)
@@ -497,8 +527,9 @@ class Music:
         del self.inflight[entity]
         if self.notices.get(entity, {}).get("until_start"):
             del self.notices[entity]
-        if fl["near_end"]:
+        if fl["near_end"] and not (entity in self.remotes and now - fl["sent"] > LEAD_MAX):
             # Acerta a antecedência com o tempo que a Alexa (ou a TV) demora mesmo a responder.
+            # Na TV, uma demora maior é um anúncio pelo meio: não conta.
             took = min(max(now - fl["sent"], LEAD_MIN), LEAD_MAX)
             lead = round(0.6 * self.lead(entity) + 0.4 * took, 2)
             if entity in self.remotes:
@@ -512,7 +543,7 @@ class Music:
         fl = self.inflight.get(entity)
         if fl:
             remote, refused = self.remotes.get(entity), None
-            if now - fl["sent"] < (remote.start_timeout if remote else START_TIMEOUT):
+            if now - fl["sent"] < self._start_limit(entity):
                 return
             if not remote:
                 try:
@@ -537,19 +568,21 @@ class Music:
         if not q["items"]:
             self.start_now.discard(entity)
             return
-        if not q["active"] or now < self.wait_until.get(entity, 0):
+        if not q["active"] or now < self.wait_until.get(entity, 0) or self._asking(entity, now):
             return
         if entity in self.start_now:
+            if entity in self.remotes and not player.busy(now) and now - player.last_playing < SETTLE:
+                return
             self.start_now.discard(entity)
             if not player.busy(now):       # se entretanto pôs outra coisa a tocar, espera que acabe
-                await self.play_from_queue(entity)
+                await self.play_from_queue(entity, why="nada a tocar")
             return
         if player.state == "playing":
             left = player.remaining(now)
             if left is not None and left <= self.lead(entity):
-                await self.play_from_queue(entity)
+                await self.play_from_queue(entity, why=f"faltam {left:.1f} s para o fim")
         elif player.state != "paused" and player.ended_at and 1 <= now - player.ended_at < 120:
-            await self.play_from_queue(entity)      # acabou sem dar tempo de pedir antes do fim
+            await self.play_from_queue(entity, why="a anterior já acabou")      # sem dar tempo de pedir antes do fim
         elif now - max(player.last_playing, self.since) > IDLE_OFF:
             q["active"] = False
             self.save()
@@ -663,7 +696,7 @@ class Music:
         if a.get("intent") in ("NextIntent", "MusicControlIntent") and "proxima" in _plain(a.get("voice_command")).split():
             q = self.queue(entity)
             if q["active"] and q["items"] and entity not in self.inflight:
-                self._spawn(self.play_from_queue(entity))
+                self._spawn(self.play_from_queue(entity, why="pedido por voz"))
 
     async def _import_history(self) -> None:
         """Na primeira vez, preenche o ranking com o que o Home Assistant ainda guarda (~10 dias)."""
