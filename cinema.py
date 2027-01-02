@@ -25,6 +25,7 @@ POLL_TV_OFF = 5
 START_AFTER = 1         # segundos de vídeo até escurecer
 PAUSE_AFTER = 1         # segundos em pausa até acender de leve
 END_AFTER = 30          # segundos sem vídeo até repor a sala (entre episódios há uma pequena falha)
+RETRY_AFTER = (2, 5)    # segundos até voltar a pedir o que o HA recusou ao repor a sala
 PAUSE_LOOK = {"brightness_pct": 12, "color_temp_kelvin": 2700}
 
 
@@ -185,7 +186,7 @@ class Cinema:
         for e, look in saved["lights"].items():
             if e not in st["locks"]:
                 extra = {} if e.startswith("switch.") else {k: v for k, v in look_of(look).items() if k != "on"}
-                jobs.append(self._call("turn_on", e, **extra))
+                jobs.append(("turn_on", e, extra))
         covers = {e: p for e, p in saved["covers"].items() if e not in st["locks"]}
         if covers:
             states = await self._states()
@@ -196,11 +197,17 @@ class Cinema:
             elif states.get("sun.sun", {}).get("state") == "above_horizon":
                 for e, pos in covers.items():
                     can = states.get(e, {}).get("attributes", {}).get("supported_features", 0) & SET_POSITION
-                    jobs.append(self._call("set_cover_position", e, position=pos) if can and pos < 100
-                                else self._call("open_cover", e))
-        for res in await asyncio.gather(*jobs, return_exceptions=True):
-            if isinstance(res, Exception):
-                log.warning("Modo cinema: não consegui repor tudo: %s", res or type(res).__name__)
+                    jobs.append(("set_cover_position", e, {"position": pos}) if can and pos < 100 else ("open_cover", e, {}))
+        for wait in (*RETRY_AFTER, None):
+            results = await asyncio.gather(*(self._call(service, e, **data) for service, e, data in jobs), return_exceptions=True)
+            failed = [(job, res) for job, res in zip(jobs, results) if isinstance(res, Exception)]
+            jobs = [job for job, _ in failed]
+            if not jobs or wait is None:
+                break
+            await asyncio.sleep(wait)
+        # Sai do cinema mesmo que algo tenha falhado: senão o filme seguinte já não escurecia a sala.
         st["cinema"] = None
         self.save_state(st)
-        log.info("Modo cinema: desligado, sala como estava")
+        for (_, e, _), res in failed:
+            log.warning("Modo cinema: não consegui repor %s: %s", e, res or type(res).__name__)
+        log.info("Modo cinema: desligado" + ("" if failed else ", sala como estava"))
